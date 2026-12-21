@@ -53,11 +53,24 @@ export class Lapse {
     this.canvas = makeCanvas(w, h);
     this.ctx = this.canvas.getContext('2d', { alpha: false });
     this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 5.5) });
+    if (this.aborted) {
+      this.abort();
+      throw new Error('Cancelled');
+    }
     this.running = true;
     this.t0 = performance.now();
     this._capture();
     this._arm();
     return this;
+  }
+
+  /** Give up without producing a file (start took too long, or failed half way). */
+  abort() {
+    this.aborted = true;
+    this.running = false;
+    clearTimeout(this.timer);
+    if (this.enc) this.enc.close();
+    if (this.canvas) freeCanvas(this.canvas);
   }
 
   _arm() {
@@ -132,11 +145,26 @@ export class SloMo {
     this.cctx = this.cur.getContext('2d', { alpha: false });
     this.octx = this.out.getContext('2d', { alpha: false });
     this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 7) });
+    if (this.aborted) {
+      this.abort();
+      throw new Error('Cancelled');
+    }
     this.running = true;
     this.t0 = 0;
     this.prevT = -1;
     this.loop = new FrameLoop(v, (now) => this._frame(now), { fallbackFps: 60 }).start();
     return this;
+  }
+
+  /** Give up without producing a file (start took too long, or failed half way). */
+  abort() {
+    this.aborted = true;
+    this.running = false;
+    if (this.loop) this.loop.stop();
+    if (this.enc) this.enc.close();
+    freeCanvas(this.prev);
+    freeCanvas(this.cur);
+    freeCanvas(this.out);
   }
 
   _emit(canvas) {

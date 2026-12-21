@@ -1,7 +1,7 @@
 // Camera app: UI wiring and capture orchestration.
 
-import { $, el, clamp, sleep, log, errText, fmtTime, nextFrame, FrameLoop, freeCanvas, canvasToBlob, makeCanvas } from './util.js';
-import { icon, toast, initDialog, setBusy } from './dom.js';
+import { $, el, clamp, sleep, log, errText, fmtTime, nextFrame, FrameLoop, freeCanvas, canvasToBlob, makeCanvas, withTimeout, frames, perf } from './util.js';
+import { icon, toast, ask, initDialog, setBusy } from './dom.js';
 import * as store from './store.js';
 import * as settings from './settings.js';
 import { MODES, MODE_LABEL } from './settings.js';
@@ -16,7 +16,7 @@ import { captureNight } from './night.js';
 import { QrScanner, safeLink } from './qr.js';
 import { Level } from './level.js';
 import { systemStill, orient, systemStillSupported } from './sysstill.js';
-import { initGallery, openGallery, galleryOpen } from './gallery.js';
+import { initGallery, openGallery, galleryOpen, galleryChanged } from './gallery.js';
 import { initSettings, openSettings, settingsOpen } from './settingsui.js';
 
 // ---------------------------------------------------------------------------------------------
@@ -28,7 +28,7 @@ const fx = $('fx');
 const state = settings.load();
 const camera = new Camera(video, { onLost: () => onCameraLost(), onMute: () => reviveCamera(3000), onUnmute: () => (reviveTries = 0) });
 
-let busy = false; // a capture is being taken / processed
+let busy = false; // a frame is being acquired, or a recorder is starting (never: "being saved")
 let session = null; // an ongoing recording-like capture: { kind, stop(), tick?() }
 let counting = null; // active self-timer countdown
 let burstOn = false;
@@ -109,8 +109,10 @@ async function openCamera(force = false) {
     opened.deviceId === state.deviceId;
   if (!same) {
     stopLoops();
+    const t0 = performance.now();
     try {
       await camera.open({ facing: state.facing, deviceId: state.deviceId, ...spec, zoom: state.zoom });
+      perf('camera', { open: performance.now() - t0, asked: spec.width + 'x' + spec.height + '@' + spec.fps, got: video.videoWidth + 'x' + video.videoHeight });
     } catch (e) {
       if (e && e.message === 'Superseded') return false;
       log('open failed', e);
@@ -156,7 +158,7 @@ async function onCameraLost() {
   // recorded, then reopen when we are visible.
   if (counting) counting.cancel();
   burstOn = false;
-  if (session) await stopSession();
+  stopSession();
   // While hidden, or while the system capture sheet has the camera, reopening waits for the return.
   if (document.hidden || nativeOpen) return;
   setTimeout(() => {
@@ -711,7 +713,7 @@ async function setMode(m) {
 // ---------------------------------------------------------------------------------------------
 // Background loops that depend on the mode (QR scanning, live portrait rendering)
 
-const qr = new QrScanner(video, onQr);
+const qr = new QrScanner(video, onQr, { idle: () => !busy && !session && darkroom.pending === 0 });
 let qrText = null;
 
 function onQr(text) {
@@ -846,46 +848,178 @@ async function startFx() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Saving
+// Darkroom: everything that happens to a capture after the moment it was taken.
+//
+// The shutter never waits for this. A photo is a canvas the instant it is grabbed; encoding it,
+// building its thumbnail and filing it happen here, in the background, while the camera is already
+// free for the next shot. Recordings are finished here too.
 
+const MAX_WAITING = 2; // full-size photos allowed to wait for developing (each holds about 50 MB)
+const MIC_WAIT_MS = 15000; // long enough to answer the iOS permission prompt
+const ENCODER_WAIT_MS = 12000;
+
+const darkroom = {
+  pending: 0, // jobs not finished yet
+  waiting: 0, // full-size canvases held by photo jobs
+  chain: Promise.resolve(), // photo jobs run one after another (encoding is processor work)
+  waiters: [],
+
+  /**
+   * @param {string} what noun used in the error message ("photo", "video")
+   * @param {() => Promise<void>} fn
+   * @param {{photo?: boolean}} o photo jobs are serialised and count against MAX_WAITING; the others
+   *        (finishing a recording is mostly waiting for the system) start right away
+   */
+  run(what, fn, o = {}) {
+    this.pending++;
+    if (o.photo) this.waiting++;
+    showWorking();
+    const work = async () => {
+      try {
+        await fn();
+      } catch (e) {
+        log('darkroom: ' + what + ' failed', e);
+        toast('Could not save that ' + what + ': ' + errText(e), 4500);
+        refreshGalleryButton();
+      } finally {
+        this.pending--;
+        if (o.photo) this.waiting--;
+        for (const w of this.waiters.splice(0)) w();
+        showWorking();
+      }
+    };
+    if (o.photo) {
+      this.chain = this.chain.then(work);
+      return this.chain;
+    }
+    return work();
+  },
+
+  /** Resolves when another full-size photo may be taken. */
+  async room() {
+    while (this.waiting >= MAX_WAITING) await new Promise((r) => this.waiters.push(r));
+  },
+
+  /** Resolves when nothing is being developed. */
+  async idle() {
+    while (this.pending > 0) await new Promise((r) => this.waiters.push(r));
+  },
+};
+
+function showWorking() {
+  $('gal').classList.toggle('working', darkroom.pending > 0);
+  if (darkroom.pending === 0) galleryChanged();
+}
+
+let galleryUrl = null;
+let galleryStamp = 0;
+
+/** Count and newest thumbnail on the gallery button. */
 async function refreshGalleryButton() {
-  const btn = $('gal');
+  const stamp = ++galleryStamp;
   try {
     const [n, last] = await Promise.all([store.count(), store.latest()]);
+    if (stamp !== galleryStamp) return; // a newer refresh is already on its way
     $('galcount').textContent = n ? String(n) : '';
-    if (refreshGalleryButton.url) URL.revokeObjectURL(refreshGalleryButton.url);
-    refreshGalleryButton.url = null;
     const thumb = last && store.thumbOf(last);
-    if (thumb) {
-      refreshGalleryButton.url = URL.createObjectURL(thumb);
-      btn.style.backgroundImage = 'url("' + refreshGalleryButton.url + '")';
-    } else btn.style.backgroundImage = '';
+    const old = galleryUrl;
+    galleryUrl = thumb ? URL.createObjectURL(thumb) : null;
+    $('gal').style.backgroundImage = galleryUrl ? 'url("' + galleryUrl + '")' : '';
+    if (old) URL.revokeObjectURL(old);
+    // The stored picture takes over from the instant preview once nothing newer is being developed.
+    if (darkroom.pending === 0) $('galprev').hidden = true;
   } catch (e) {
     log('gallery button', e);
   }
 }
 
-async function saveImageCanvas(canvas, mode) {
-  const blob = await canvasToBlob(canvas, 'image/jpeg', state.jpegQ);
-  const thumb = await makeThumb(canvas, canvas.width, canvas.height);
-  await store.add({ type: 'image', blob, thumb, created: Date.now(), w: canvas.width, h: canvas.height, mode, size: blob.size });
-  refreshGalleryButton();
+/** Show a capture in the gallery button the instant it is taken, before it has been developed. */
+function showInstant(source, sw, sh) {
+  if (!sw || !sh) return;
+  try {
+    const c = $('galprev');
+    const side = Math.min(sw, sh);
+    c.getContext('2d', { alpha: false }).drawImage(source, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, c.width, c.height);
+    c.hidden = false;
+  } catch (e) {
+    log('instant preview', e);
+  }
 }
 
-async function saveVideoBlob(blob, meta) {
-  if (!blob || blob.size < 800) throw new Error('The recording came out empty');
-  await store.add({
-    type: 'video',
-    blob,
-    thumb: meta.thumb || null,
-    created: Date.now(),
-    w: meta.w || 0,
-    h: meta.h || 0,
-    duration: Math.round(meta.duration || 0),
-    mode: meta.mode,
-    size: blob.size,
-  });
+function onStoreChange() {
   refreshGalleryButton();
+  galleryChanged();
+}
+
+/**
+ * Hand a freshly grabbed canvas to the darkroom. Returns immediately.
+ * @param {HTMLCanvasElement} canvas the darkroom owns it from here on (and frees it)
+ * @param {string} mode 'photo' | 'burst' | 'portrait' | 'night' | 'pano'
+ * @param {{matrix?: number[] | null, portrait?: number, created?: number}} o
+ */
+function develop(canvas, mode, o = {}) {
+  const created = o.created || Date.now();
+  const quality = state.jpegQ;
+  const taken = performance.now();
+  showInstant(canvas, canvas.width, canvas.height);
+  darkroom.run(
+    'photo',
+    async () => {
+      try {
+        await frames(2); // let the shutter blink and the instant preview reach the screen first
+        const t0 = performance.now();
+        if (o.portrait) {
+          const r = await portraitStill(canvas, o.portrait);
+          log('portrait', { coverage: +r.coverage.toFixed(3), applied: r.applied });
+          if (!r.applied) toast('No person found, so the photo was saved without blur', 3600);
+        }
+        if (o.matrix) await applyMatrix(canvas, o.matrix);
+        const t1 = performance.now();
+        const blob = await withTimeout(canvasToBlob(canvas, 'image/jpeg', quality), 15000, 'Encoding the photo');
+        const t2 = performance.now();
+        const thumb = await makeThumb(canvas, canvas.width, canvas.height);
+        store.add({ type: 'image', blob, thumb, created, w: canvas.width, h: canvas.height, mode, size: blob.size });
+        perf(mode, {
+          size: ((canvas.width * canvas.height) / 1e6).toFixed(1) + 'MP',
+          queued: t0 - taken,
+          effects: t1 - t0,
+          encode: t2 - t1,
+          thumb: performance.now() - t2,
+          kb: Math.round(blob.size / 1024),
+        });
+      } finally {
+        freeCanvas(canvas);
+      }
+    },
+    { photo: true }
+  );
+}
+
+/**
+ * Finish a recording in the background. Returns immediately.
+ * @param {string} mode 'video' | 'cinematic' | 'slomo' | 'lapse'
+ * @param {() => Promise<{blob: Blob, duration?: number, w?: number, h?: number}>} finish
+ * @param {{thumb?: Blob | null, created: number, duration?: number, w?: number, h?: number}} meta
+ */
+function developVideo(mode, finish, meta) {
+  const t0 = performance.now();
+  darkroom.run('video', async () => {
+    const out = await withTimeout(finish(), 20000, 'Finishing the recording');
+    const blob = out && out.blob;
+    if (!blob || blob.size < 800) throw new Error('the recording came out empty');
+    store.add({
+      type: 'video',
+      blob,
+      thumb: meta.thumb || null,
+      created: meta.created,
+      w: out.w || meta.w || 0,
+      h: out.h || meta.h || 0,
+      duration: Math.round(out.duration ?? meta.duration ?? 0),
+      mode,
+      size: blob.size,
+    });
+    perf(mode, { finish: performance.now() - t0, mb: (blob.size / 1048576).toFixed(1) });
+  });
 }
 
 function blink() {
@@ -944,8 +1078,12 @@ async function grabStill(burst = false, readback = false) {
   return canvas;
 }
 
+/** Take a photo. Done as soon as the frame is in hand; developing happens in the darkroom. */
 async function shootPhoto(burst = false) {
   const matrix = filterMatrix(state.filter, state.ev);
+  const plain = isIdentity(matrix);
+  const created = Date.now();
+  const t0 = performance.now();
 
   // Experimental path: iOS still pipeline, verified against the live view.
   if (!burst && state.sysStill && systemStillSupported()) {
@@ -957,20 +1095,16 @@ async function shootPhoto(burst = false) {
         const swap = sys.t.rot === 90 || sys.t.rot === 270;
         const ow = swap ? sys.h : sys.w;
         const oh = swap ? sys.w : sys.h;
-        const untouched =
-          sys.t.rot === 0 && !sys.t.flip && !p.mirror && p.zoom === 1 && isIdentity(matrix) && Math.abs(ow / oh - p.ar) < 0.012;
+        const untouched = sys.t.rot === 0 && !sys.t.flip && !p.mirror && p.zoom === 1 && plain && Math.abs(ow / oh - p.ar) < 0.012;
         if (untouched) {
           const thumb = await makeThumb(sys.img, sys.w, sys.h);
-          await store.add({ type: 'image', blob: sys.blob, thumb, created: Date.now(), w: sys.w, h: sys.h, mode: 'photo', size: sys.blob.size });
-          refreshGalleryButton();
+          store.add({ type: 'image', blob: sys.blob, thumb, created, w: sys.w, h: sys.h, mode: 'photo', size: sys.blob.size });
           return;
         }
         const oriented = orient(sys.img, sys.w, sys.h, sys.t);
-        const canvas = grab(oriented, ow, oh, { ar: p.ar, zoom: p.zoom, mirror: p.mirror, readback: !isIdentity(matrix) });
+        const canvas = grab(oriented, ow, oh, { ar: p.ar, zoom: p.zoom, mirror: p.mirror, readback: !plain });
         freeCanvas(oriented);
-        applyMatrix(canvas, matrix);
-        await saveImageCanvas(canvas, 'photo');
-        freeCanvas(canvas);
+        develop(canvas, 'photo', { matrix: plain ? null : matrix, created });
         return;
       } finally {
         sys.release();
@@ -979,31 +1113,20 @@ async function shootPhoto(burst = false) {
     // Not verifiable: fall through to the live-view capture.
   }
 
-  const canvas = await grabStill(burst, !isIdentity(matrix));
-  try {
-    applyMatrix(canvas, matrix);
-    await saveImageCanvas(canvas, burst ? 'burst' : 'photo');
-  } finally {
-    freeCanvas(canvas);
-  }
+  const canvas = await grabStill(burst, !plain);
+  perf('shutter', { grab: performance.now() - t0 });
+  develop(canvas, burst ? 'burst' : 'photo', { matrix: plain ? null : matrix, created });
 }
 
 async function shootPortrait() {
+  const created = Date.now();
   const canvas = await grabStill(false);
-  try {
-    setBusy('Blurring background\u2026');
-    await sleep(30); // let the overlay paint before the heavy work
-    const r = await portraitStill(canvas, state.depth);
-    log('portrait', { coverage: +r.coverage.toFixed(3), applied: r.applied });
-    if (!r.applied) toast('No person found, so the photo was saved without blur', 3600);
-    await saveImageCanvas(canvas, 'portrait');
-  } finally {
-    freeCanvas(canvas);
-  }
+  develop(canvas, 'portrait', { portrait: state.depth, created });
 }
 
 async function shootNight() {
   const p = frameParams();
+  const t0 = performance.now();
   setBusy('Hold still\u2026');
   const { canvas, used } = await captureNight({
     video,
@@ -1016,21 +1139,20 @@ async function shootNight() {
     onProgress: (done, total) => ($('busytext').textContent = 'Hold still\u2026 ' + done + '/' + total),
   });
   blink();
-  try {
-    setBusy('Processing\u2026');
-    await sleep(20);
-    await saveImageCanvas(canvas, 'night');
-    log('night saved', { used });
-  } finally {
-    freeCanvas(canvas);
-  }
+  perf('night capture', { frames: used, ms: performance.now() - t0 });
+  develop(canvas, 'night', { created: Date.now() });
 }
 
+/** Run a capture; nothing else may start until the frame is in hand (not until it is saved). */
 async function guarded(fn) {
   if (busy) return;
   busy = true;
-  document.body.classList.add('busy');
   try {
+    if (darkroom.waiting >= MAX_WAITING) {
+      // Two full-size photos are still being developed: wait for one, and show that we are waiting.
+      document.body.classList.add('busy');
+      await darkroom.room();
+    }
     await fn();
   } catch (e) {
     log('capture failed', e);
@@ -1082,6 +1204,8 @@ async function startBurst() {
   const info = $('info');
   try {
     while (burstOn && n < 60) {
+      await darkroom.room(); // the burst runs as fast as photos can be developed
+      if (!burstOn) break;
       await shootPhoto(true);
       n++;
       info.textContent = n + (n === 1 ? ' shot' : ' shots');
@@ -1120,36 +1244,45 @@ function setRecordingUi(on) {
   updateInfo();
 }
 
-async function stopSession() {
+/**
+ * End the running session. Returns at once: recording stops at this instant, the controls and the
+ * camera are free again immediately, and the file is finished in the darkroom.
+ */
+function stopSession() {
   if (!session) return;
   const s = session;
-  if (s.stopping) return;
-  s.stopping = true;
-  setBusy(s.kind === 'pano' ? 'Stitching\u2026' : 'Saving\u2026');
+  session = null;
+  setRecordingUi(false);
   try {
-    await s.stop();
+    s.stop();
   } catch (e) {
     log('session stop failed', e);
     toast(errText(e), 4000);
-  } finally {
-    session = null;
-    setRecordingUi(false);
-    setBusy(null);
-    busy = false;
   }
 }
 
+/** Thumbnail of what the camera sees now. Never holds a recording up: gives up after a moment. */
 async function posterThumb() {
   try {
-    return await makeThumb(video, video.videoWidth, video.videoHeight);
+    return await withTimeout(makeThumb(video, video.videoWidth, video.videoHeight), 1500, 'Thumbnail');
   } catch {
     return null;
   }
 }
 
+/** Microphone for a recording. If it does not answer in time the recording goes ahead without sound. */
 async function micTrack() {
   if (!state.audio) return { stream: null, track: null };
-  const stream = await openMic();
+  const pending = openMic();
+  let stream;
+  try {
+    stream = await withTimeout(pending, MIC_WAIT_MS, 'Microphone');
+  } catch (e) {
+    log('mic', e);
+    pending.then(stopStream); // if it turns up later it is not needed any more
+    toast('Recording without sound (the microphone did not answer)');
+    return { stream: null, track: null };
+  }
   if (!stream) {
     toast('Recording without sound (microphone not allowed)');
     return { stream: null, track: null };
@@ -1161,8 +1294,9 @@ async function startVideo() {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw) throw new Error('The camera is not ready yet');
-  const thumb = await posterThumb();
-  const mic = await micTrack();
+  const created = Date.now();
+  const tap = performance.now();
+  const [thumb, mic] = await Promise.all([posterThumb(), micTrack()]);
   let fps = state.videoFps;
   try {
     fps = Math.round(camera.track.getSettings().frameRate) || fps;
@@ -1176,6 +1310,7 @@ async function startVideo() {
   let rec = null;
   let w = vw;
   let h = vh;
+  let me = null; // this recording's session object
 
   const begin = () => {
     let videoTrack = camera.track;
@@ -1196,7 +1331,7 @@ async function startVideo() {
       mime,
       videoBits: videoBitrate(w, h, useCanvas ? Math.min(30, fps) : fps, state.hevc && mime.includes('hvc1')),
       onStall: () => {
-        if (!useCanvas || !session || session.stopping) return;
+        if (!useCanvas || !me || session !== me) return;
         // The canvas path produced no data on this device: restart straight from the camera.
         log('canvas recording stalled; falling back to the camera track');
         try {
@@ -1229,14 +1364,28 @@ async function startVideo() {
   }
 
   let t0 = performance.now();
-  session = {
+  perf('video start', { ms: t0 - tap, sound: mic.track ? 'yes' : 'no', source: useCanvas ? 'canvas' : 'camera' });
+  me = session = {
     kind: 'video',
     hud: () => fmtTime((performance.now() - t0) / 1000),
-    stop: async () => {
-      const out = await rec.stop();
-      if (feed) feed.stop();
-      stopStream(mic.stream);
-      await saveVideoBlob(out.blob, { thumb, duration: (performance.now() - t0) / 1000, w, h, mode: 'video' });
+    stop: () => {
+      const duration = (performance.now() - t0) / 1000;
+      const usedFeed = feed;
+      const size = { w, h };
+      const file = rec.stop(); // the recorder stops here and now; its file arrives a moment later
+      showInstant(video, video.videoWidth, video.videoHeight);
+      developVideo(
+        'video',
+        async () => {
+          try {
+            return { ...(await file), duration, ...size };
+          } finally {
+            if (usedFeed) usedFeed.stop();
+            stopStream(mic.stream);
+          }
+        },
+        { thumb, created, duration, ...size }
+      );
     },
   };
   setRecordingUi(true);
@@ -1244,8 +1393,12 @@ async function startVideo() {
 
 async function startCinematic() {
   if (!fxRun) throw new Error('Background blur is still loading');
-  const thumb = await posterThumb();
-  const mic = await micTrack();
+  const created = Date.now();
+  const [thumb, mic] = await Promise.all([posterThumb(), micTrack()]);
+  if (!fxRun) {
+    stopStream(mic.stream);
+    throw new Error('Background blur is still loading');
+  }
   fxRun.locked = true;
   const run = fxRun;
   const stream = fx.captureStream(30);
@@ -1266,18 +1419,30 @@ async function startCinematic() {
   session = {
     kind: 'cinematic',
     hud: () => fmtTime((performance.now() - t0) / 1000),
-    stop: async () => {
-      const out = await rec.stop();
+    stop: () => {
+      const duration = (performance.now() - t0) / 1000;
+      const file = rec.stop();
       run.locked = false;
-      stopStream(stream);
-      stopStream(mic.stream);
-      await saveVideoBlob(out.blob, { thumb, duration: (performance.now() - t0) / 1000, w, h, mode: 'cinematic' });
+      showInstant(fx, fx.width, fx.height);
+      developVideo(
+        'cinematic',
+        async () => {
+          try {
+            return { ...(await file), duration, w, h };
+          } finally {
+            stopStream(stream);
+            stopStream(mic.stream);
+          }
+        },
+        { thumb, created, duration, w, h }
+      );
     },
   };
   setRecordingUi(true);
 }
 
 async function startSloMo() {
+  const created = Date.now();
   const thumb = await posterThumb();
   const slo = new SloMo({
     video,
@@ -1288,20 +1453,34 @@ async function startSloMo() {
       stopSession();
     },
   });
-  await slo.start();
+  try {
+    await withTimeout(slo.start(), ENCODER_WAIT_MS, 'Video encoder');
+  } catch (e) {
+    slo.abort();
+    throw e;
+  }
   session = {
     kind: 'slomo',
     hud: () => fmtTime(slo.seconds) + ' \u2192 ' + fmtTime(slo.seconds * state.slomo),
-    stop: async () => {
-      const out = await slo.stop();
-      log('slomo', { sourceFps: Math.round(out.sourceFps), blended: out.blended, frames: out.frames });
-      await saveVideoBlob(out.blob, { thumb, duration: out.duration, w: out.w, h: out.h, mode: 'slomo' });
+    stop: () => {
+      showInstant(video, video.videoWidth, video.videoHeight);
+      const file = slo.stop(); // capturing stops now; the encoder finishes in the background
+      developVideo(
+        'slomo',
+        async () => {
+          const out = await file;
+          log('slomo', { sourceFps: Math.round(out.sourceFps), blended: out.blended, frames: out.frames });
+          return out;
+        },
+        { thumb, created }
+      );
     },
   };
   setRecordingUi(true);
 }
 
 async function startLapse() {
+  const created = Date.now();
   const thumb = await posterThumb();
   const lapse = new Lapse({
     video,
@@ -1312,19 +1491,26 @@ async function startLapse() {
       stopSession();
     },
   });
-  await lapse.start();
+  try {
+    await withTimeout(lapse.start(), ENCODER_WAIT_MS, 'Video encoder');
+  } catch (e) {
+    lapse.abort();
+    throw e;
+  }
   session = {
     kind: 'lapse',
     hud: () => fmtTime(lapse.seconds) + ' \u2192 ' + fmtTime(lapse.frames / 30),
-    stop: async () => {
-      const out = await lapse.stop();
-      await saveVideoBlob(out.blob, { thumb, duration: out.duration, w: out.w, h: out.h, mode: 'lapse' });
+    stop: () => {
+      showInstant(video, video.videoWidth, video.videoHeight);
+      const file = lapse.stop();
+      developVideo('lapse', () => file, { thumb, created });
     },
   };
   setRecordingUi(true);
 }
 
 async function startPano() {
+  const created = Date.now();
   const prev = $('panoprev');
   const pctx = prev.getContext('2d');
   pctx.clearRect(0, 0, prev.width, prev.height);
@@ -1352,8 +1538,8 @@ async function startPano() {
   showHint('Move slowly and steadily to one side. Tap the shutter to finish.', 4000);
   session = {
     kind: 'pano',
-    stop: async () => {
-      const canvas = pano.stop();
+    stop: () => {
+      const canvas = pano.stop(); // the stitching was done during the sweep
       $('panobar').hidden = true;
       $('panoline').style.transform = '';
       if (camera.canLockWb && !state.wbLock) camera.setWbLock(false);
@@ -1361,19 +1547,16 @@ async function startPano() {
         toast('Move the phone sideways while capturing to make a panorama', 3600);
         return;
       }
-      try {
-        await saveImageCanvas(canvas, 'pano');
-      } finally {
-        freeCanvas(canvas);
-      }
+      develop(canvas, 'pano', { created });
     },
   };
   setRecordingUi(true);
 }
 
 // Photo while recording a video.
-$('still').addEventListener('click', async () => {
+$('still').addEventListener('click', () => {
   if (!session || busy) return;
+  if (darkroom.waiting >= MAX_WAITING) return; // two photos already waiting: skip, do not stall the recording
   try {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
@@ -1385,8 +1568,7 @@ $('still').addEventListener('click', async () => {
       canvas = grab(video, vw, vh, { mirror: camera.front && state.mirrorFront });
     }
     blink();
-    await saveImageCanvas(canvas, 'photo');
-    freeCanvas(canvas);
+    develop(canvas, 'photo');
   } catch (e) {
     toast(errText(e));
   }
@@ -1454,7 +1636,8 @@ function videoPoster(url) {
   });
 }
 
-async function importNative(file) {
+/** File handed back by the iOS capture screen: filed in the background like any other capture. */
+function importNative(file) {
   if (!file) return;
   const isImage = /^image\//.test(file.type);
   const isVideo = /^video\//.test(file.type);
@@ -1462,27 +1645,24 @@ async function importNative(file) {
     toast('That file type is not supported');
     return;
   }
-  setBusy('Importing\u2026');
-  const url = URL.createObjectURL(file);
-  try {
-    const blob = file.slice(0, file.size, file.type); // drop the file name
-    if (isImage) {
-      const img = await loadImage(url);
-      const thumb = await makeThumb(img, img.naturalWidth, img.naturalHeight);
-      await store.add({ type: 'image', blob, thumb, created: Date.now(), w: img.naturalWidth, h: img.naturalHeight, mode: 'native', size: blob.size });
-    } else {
-      const meta = await videoPoster(url);
-      await store.add({ type: 'video', blob, thumb: meta.thumb, created: Date.now(), w: meta.w, h: meta.h, duration: Math.round(meta.duration), mode: 'native', size: blob.size });
+  const created = Date.now();
+  darkroom.run(isImage ? 'photo' : 'video', async () => {
+    const url = URL.createObjectURL(file);
+    try {
+      const blob = file.slice(0, file.size, file.type); // drop the file name
+      if (isImage) {
+        const img = await withTimeout(loadImage(url), 20000, 'Reading the photo');
+        const thumb = await makeThumb(img, img.naturalWidth, img.naturalHeight);
+        store.add({ type: 'image', blob, thumb, created, w: img.naturalWidth, h: img.naturalHeight, mode: 'native', size: blob.size });
+      } else {
+        const meta = await videoPoster(url);
+        store.add({ type: 'video', blob, thumb: meta.thumb, created, w: meta.w, h: meta.h, duration: Math.round(meta.duration), mode: 'native', size: blob.size });
+      }
+      toast('Added to the gallery');
+    } finally {
+      URL.revokeObjectURL(url);
     }
-    refreshGalleryButton();
-    toast('Added to the gallery');
-  } catch (e) {
-    log('import', e);
-    toast('Could not import: ' + errText(e));
-  } finally {
-    URL.revokeObjectURL(url);
-    setBusy(null);
-  }
+  });
 }
 
 for (const id of ['pickphoto', 'pickvideo']) {
@@ -1490,7 +1670,7 @@ for (const id of ['pickphoto', 'pickvideo']) {
   input.addEventListener('change', async () => {
     const file = input.files && input.files[0];
     input.value = '';
-    await importNative(file);
+    importNative(file);
     nativeClosed();
   });
   input.addEventListener('cancel', nativeClosed);
@@ -1507,7 +1687,7 @@ async function onShutter() {
     return;
   }
   if (session) {
-    await stopSession();
+    stopSession();
     return;
   }
   if (busy) return;
@@ -1529,6 +1709,7 @@ async function onShutter() {
   }
   // Recording-style modes: starting must not overlap anything else.
   busy = true;
+  document.body.classList.add('arming'); // the shutter shows "stop" at once, while the recorder spins up
   try {
     if (state.mode === 'video') await startVideo();
     else if (state.mode === 'cinematic') await startCinematic();
@@ -1542,6 +1723,7 @@ async function onShutter() {
     setRecordingUi(false);
   } finally {
     busy = false;
+    document.body.classList.remove('arming');
   }
 }
 
@@ -1678,7 +1860,7 @@ function set(key, value) {
 async function pauseApp() {
   if (counting) counting.cancel();
   burstOn = false;
-  if (session) await stopSession();
+  stopSession(); // immediate: the recording is finished in the background
   stopLoops();
   await camera.stop();
 }
@@ -1691,7 +1873,11 @@ function syncLifecycle() {
   lifeChain = lifeChain
     .then(async () => {
       if (document.hidden) await pauseApp();
-      else if (started && !camera.live && !camera.opening) await openCamera(true);
+      else {
+        store.retry(); // the disk may answer again now (other tabs closed, connection restored)
+        checkForUpdate();
+        if (started && !camera.live && !camera.opening) await openCamera(true);
+      }
     })
     .catch((e) => log('lifecycle', e));
 }
@@ -1753,18 +1939,17 @@ async function init() {
   }
   if (!modeAvailable(state.mode)) state.mode = 'photo';
   initDialog();
-  initGallery({ onChange: refreshGalleryButton });
+  initGallery({ onChange: refreshGalleryButton, pending: () => darkroom.pending });
   initSettings(app);
   $('flip').append(icon('flip'));
   renderModes();
   renderTop();
   applyPreview();
   layout();
+  // Storage starts in the background; nothing below waits for it.
+  store.init({ onChange: onStoreChange, onNotice: (message) => toast(message, 7000) });
   store.requestPersistence();
-  store
-    .sweep()
-    .catch((e) => log('sweep', e))
-    .then(refreshGalleryButton);
+  refreshGalleryButton();
 
   // The level needs a tap before iOS will hand over motion data.
   if (state.level && Level.supported()) {
@@ -1784,6 +1969,7 @@ async function init() {
   started = true;
   await openCamera(true);
   showHint(MODE_HINT[state.mode] || '', 3500);
+  checkForUpdate();
 }
 
 // Close sheets when the gallery/settings close buttons are used: restart the loops they paused.
@@ -1799,7 +1985,58 @@ $('setclose').addEventListener('click', () => {
   reviveCamera(300);
 });
 
+// ---------------------------------------------------------------------------------------------
+// Updates. GitHub Pages lets a phone keep an old copy of the page for a while, so the app asks the
+// site which build is current (a tiny same-origin request) and offers a reload when it is behind.
+
+let updateChecked = 0;
+let updateRev = null;
+
+async function checkForUpdate() {
+  const mine = document.body.dataset.rev;
+  if (!mine || Date.now() - updateChecked < 5 * 60 * 1000) return;
+  updateChecked = Date.now();
+  try {
+    const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store', credentials: 'omit', redirect: 'error' });
+    if (!res.ok) return;
+    const info = await res.json();
+    const rev = info && info.rev;
+    if (typeof rev !== 'string' || !/^[0-9a-f]{8,40}$/.test(rev) || rev === mine) return; // the reply is untrusted input
+    updateRev = rev;
+    $('update').hidden = false;
+    log('update available', rev);
+  } catch {
+    /* offline or not published yet: nothing to do */
+  }
+}
+
+$('update').addEventListener('click', async () => {
+  if (!updateRev || session || busy) return;
+  if (darkroom.pending > 0) await darkroom.idle();
+  const st = store.status();
+  if (st.inMemory > 0 && st.mode === 'memory') {
+    if (!(await ask('Captures that are only in memory will be lost on reload. Reload anyway?', 'Reload', 'Not now', true))) return;
+  } else await withTimeout(store.settled(), 5000, 'Saving').catch(() => {});
+  // A new address, so no cached copy of the page can be served.
+  location.replace(location.pathname + '?v=' + encodeURIComponent(updateRev));
+});
+
 // Handle for debugging from the browser's Web Inspector and for the automated tests.
-window.__cam = { app, state, camera, store, get session() { return session; }, get busy() { return busy; } };
+window.__cam = {
+  app,
+  state,
+  camera,
+  store,
+  darkroom,
+  get session() {
+    return session;
+  },
+  get busy() {
+    return busy;
+  },
+  get jobs() {
+    return darkroom.pending;
+  },
+};
 
 init();

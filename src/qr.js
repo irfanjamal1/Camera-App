@@ -3,6 +3,9 @@
 
 import { makeCanvas, log } from './util.js';
 
+// Reading a frame back from a 12 MP stream is not free, so look a little less often than "live".
+const SCAN_EVERY_MS = 600;
+
 let lib = null;
 const loadLib = () => lib || (lib = import('jsqr').then((m) => m.default || m));
 
@@ -24,10 +27,12 @@ export class QrScanner {
   /**
    * @param {HTMLVideoElement} video
    * @param {(text: string | null) => void} onResult called with the decoded text, or null when it leaves view
+   * @param {{idle?: () => boolean}} [opts] idle: scanning is skipped while this returns false
    */
-  constructor(video, onResult) {
+  constructor(video, onResult, opts = {}) {
     this.video = video;
     this.onResult = onResult;
+    this.idle = opts.idle || (() => true);
     this.timer = 0;
     this.active = false;
     this.last = null;
@@ -46,7 +51,7 @@ export class QrScanner {
       } catch (e) {
         log('qr', e);
       }
-      if (this.active) this.timer = setTimeout(tick, 380);
+      if (this.active) this.timer = setTimeout(tick, SCAN_EVERY_MS);
     };
     this.timer = setTimeout(tick, 600);
   }
@@ -65,6 +70,7 @@ export class QrScanner {
     const vw = v.videoWidth;
     const vh = v.videoHeight;
     if (!vw || !vh || document.hidden) return;
+    if (!this.idle()) return; // never compete with a capture for the main thread
     const jsQR = await loadLib();
     if (!this.active) return;
     const s = Math.min(1, 480 / Math.max(vw, vh));

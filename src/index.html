@@ -19,7 +19,7 @@
 <link rel="stylesheet" href="%CSS%">
 <script type="module" src="%JS%"></script>
 </head>
-<body data-build="%BUILD%">
+<body data-build="%BUILD%" data-rev="%REV%">
 
 <div id="app" class="app">
   <header id="top" class="top" aria-label="Camera controls"></header>
@@ -53,7 +53,7 @@
     <div id="zoom" class="zoom"></div>
     <nav id="modes" class="modes" aria-label="Camera mode"></nav>
     <div id="bar" class="bar">
-      <button id="gal" class="galbtn" aria-label="Open gallery"><span id="galcount"></span></button>
+      <button id="gal" class="galbtn" aria-label="Open gallery"><canvas id="galprev" width="104" height="104" hidden></canvas><span id="galcount"></span></button>
       <div class="shutwrap">
         <button id="shutter" class="shutter" aria-label="Shutter"><i></i></button>
         <button id="still" class="still" hidden aria-label="Take a photo while recording"></button>
@@ -69,6 +69,7 @@
   <button id="startbtn" class="pill big">Enable camera</button>
 </div>
 
+<button id="update" class="update" hidden>Update ready &middot; tap to reload</button>
 <div id="screenflash" class="screenflash" hidden></div>
 <div id="toast" class="toast" hidden role="status"></div>
 
@@ -79,7 +80,7 @@
     <button id="galclear" class="pill danger">Clear all</button>
   </header>
   <div id="galgrid" class="galgrid"></div>
-  <p class="note">Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.</p>
+  <p id="galnote" class="note">Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.</p>
 </section>
 
 <section id="viewer" class="sheet" hidden aria-label="Viewer">

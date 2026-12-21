@@ -41,6 +41,14 @@ Use **System** mode when you need the full iOS pipeline for a shot.
 Captures go to a temporary gallery inside the app (IndexedDB on the device). Anything not saved to
 Photos is deleted after 24 hours. Removing the app from the Home Screen removes its gallery too.
 
+Capturing never waits for the disk. A capture is usable (gallery, Save to Photos) the moment it
+exists and is written to disk in the background; developing a photo (effects, JPEG encoding) and
+finishing a recording also happen in the background, so the shutter is free at once. Every disk
+operation is time-boxed: if the database does not answer, captures are kept in memory, the app says
+so, and they are written out when the disk answers again. The database is opened without a version
+number and never upgraded, because an upgrade waits for every other open tab (that is how 2.0 could
+hang). A schema change gets a new database name instead (`src/store.js`).
+
 ## Privacy and security
 
 - Photos, video, audio and QR contents are processed and stored on the device only. The app has no
@@ -66,7 +74,7 @@ npm ci
 npm run build   # bundles src/ into assets/ and writes index.html
 ```
 
-`index.html`, `assets/` and `src/checksums.js` are generated; edit the files in `src/` and rebuild.
+`index.html`, `version.json`, `assets/` and `src/checksums.js` are generated; edit the files in `src/` and rebuild.
 GitHub Pages serves the repository root (`.nojekyll` turns off Jekyll processing).
 
 | Path | Contents |

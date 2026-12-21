@@ -120,6 +120,30 @@ function nextFrame(video2, timeoutMs = 400) {
     setTimeout(finish2, timeoutMs);
   });
 }
+var pause = () => new Promise((r) => setTimeout(r, 0));
+function frames(n = 1) {
+  return new Promise((resolve) => {
+    let left = n;
+    let done = false;
+    const finish2 = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    const step2 = () => --left <= 0 ? finish2() : requestAnimationFrame(step2);
+    requestAnimationFrame(step2);
+    setTimeout(finish2, 60 * n + 60);
+  });
+}
+var PERF = [];
+function perf(what, parts) {
+  const line = what + " " + Object.entries(parts).map(([k, v]) => k + "=" + (typeof v === "number" ? Math.round(v) : v)).join(" ");
+  PERF.push((/* @__PURE__ */ new Date()).toISOString().slice(11, 19) + " " + line);
+  if (PERF.length > 24) PERF.shift();
+  if (typeof console !== "undefined") console.debug("[cam] perf", line);
+}
+var getPerf = () => PERF.slice();
 var isStandalone = () => typeof navigator !== "undefined" && navigator.standalone === true || typeof matchMedia === "function" && matchMedia("(display-mode: standalone)").matches;
 var FrameLoop = class {
   constructor(video2, fn, { maxFps = 0, fallbackFps = 30 } = {}) {
@@ -284,6 +308,7 @@ function segRow(label, sub, options, value, onChange2) {
 // src/store.js
 var store_exports = {};
 __export(store_exports, {
+  LIMITS: () => LIMITS,
   TTL_MS: () => TTL_MS,
   add: () => add,
   all: () => all,
@@ -291,96 +316,419 @@ __export(store_exports, {
   count: () => count,
   del: () => del,
   get: () => get,
+  init: () => init,
   latest: () => latest,
   requestPersistence: () => requestPersistence,
+  retry: () => retry,
+  settled: () => settled,
+  status: () => status,
   sweep: () => sweep,
   thumbOf: () => thumbOf,
   usage: () => usage
 });
-var DB_NAME = "camera-app";
-var DB_VERSION = 2;
+var DB_NAME = "camera-roll";
+var LEGACY_DB = "camera-app";
 var STORE = "media";
 var TTL_MS = 24 * 60 * 60 * 1e3;
-var dbPromise = null;
+var LIMITS = { open: 2500, read: 2500, write: 1e4, writePerMB: 100 };
+var state = {
+  mode: "starting",
+  // 'starting' | 'disk' | 'memory'
+  reason: "",
+  // why we are in memory mode
+  openMs: null,
+  lastWriteMs: null,
+  failures: 0,
+  noticed: false
+};
+var live = /* @__PURE__ */ new Map();
+var gone = /* @__PURE__ */ new Set();
+var db = null;
+var opening = null;
+var hooks = {
+  onChange() {
+  },
+  /** @param {string} _message */
+  onNotice(_message) {
+  }
+};
+var writeChain = Promise.resolve();
+var pendingWrites = 0;
+var uidSeq = 0;
+var changeTimer = 0;
+function changed() {
+  clearTimeout(changeTimer);
+  changeTimer = setTimeout(() => {
+    try {
+      hooks.onChange();
+    } catch (e) {
+      log("store change hook", e);
+    }
+  }, 0);
+}
+function makeUid(created) {
+  uidSeq = (uidSeq + 1) % 46656;
+  const rand = Math.floor(Math.random() * 46656);
+  return created.toString(36).padStart(9, "0") + "-" + uidSeq.toString(36).padStart(3, "0") + rand.toString(36).padStart(3, "0");
+}
+var timeoutError = (what) => Object.assign(new Error(what + " did not respond"), { timeout: true });
 function openDb() {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
+  if (db) return Promise.resolve(db);
+  if (opening) return opening;
+  const started2 = performance.now();
+  const attempt = new Promise((resolve, reject) => {
     let req;
     try {
-      req = indexedDB.open(DB_NAME, DB_VERSION);
+      req = indexedDB.open(DB_NAME);
     } catch (e) {
       reject(e);
       return;
     }
     req.onupgradeneeded = () => {
-      const db = req.result;
-      const os = db.objectStoreNames.contains(STORE) ? req.transaction.objectStore(STORE) : db.createObjectStore(STORE, { keyPath: "id", autoIncrement: true });
-      if (!os.indexNames.contains("created")) os.createIndex("created", "created");
+      const d = req.result;
+      if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE, { keyPath: "uid" });
     };
     req.onsuccess = () => {
-      const db = req.result;
-      db.onversionchange = () => db.close();
-      resolve(db);
-    };
-    req.onerror = () => reject(req.error || new Error("Could not open local storage"));
-    req.onblocked = () => reject(new Error("Local storage is busy in another tab"));
-  });
-  dbPromise.catch(() => {
-    dbPromise = null;
-  });
-  return dbPromise;
-}
-function tx(mode, work) {
-  return openDb().then(
-    (db) => new Promise((resolve, reject) => {
-      let result;
-      let t;
-      try {
-        t = db.transaction(STORE, mode);
-      } catch (e) {
-        reject(e);
+      const d = req.result;
+      if (!d.objectStoreNames.contains(STORE)) {
+        d.close();
+        reject(new Error("Local storage is damaged"));
         return;
       }
-      const req = work(t.objectStore(STORE));
-      if (req) {
-        req.onsuccess = () => {
-          result = req.result;
-        };
-      }
-      t.oncomplete = () => resolve(result);
-      t.onabort = t.onerror = () => {
-        const err = t.error || req && req.error || new Error("Storage error");
-        if (err && err.name === "QuotaExceededError") {
-          reject(new Error("Storage is full. Save or delete some captures first."));
-        } else reject(err);
+      d.onversionchange = () => {
+        d.close();
+        if (db === d) db = null;
       };
+      d.onclose = () => {
+        if (db === d) db = null;
+        log("storage: connection closed by the system");
+      };
+      resolve(d);
+    };
+    req.onerror = () => reject(req.error || new Error("Could not open local storage"));
+    req.onblocked = () => log("storage: open is waiting for another tab");
+  });
+  opening = new Promise((resolve, reject) => {
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      reject(timeoutError("Local storage"));
+    }, LIMITS.open);
+    attempt.then(
+      (d) => {
+        clearTimeout(timer);
+        db = d;
+        state.openMs = Math.round(performance.now() - started2);
+        if (late) recover("opened late (" + state.openMs + " ms)");
+        else resolve(d);
+      },
+      (e) => {
+        clearTimeout(timer);
+        if (!late) reject(e);
+        else log("storage: open failed after the time limit", e);
+      }
+    );
+  }).finally(() => {
+    opening = null;
+  });
+  return opening;
+}
+function txOnce(mode, work, ms) {
+  return openDb().then(
+    (d) => new Promise((resolve, reject) => {
+      let t;
+      let req;
+      let done = false;
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        timedOut = true;
+        reject(timeoutError("Local storage"));
+      }, ms);
+      const finish2 = (fn, v) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        fn(v);
+      };
+      try {
+        t = d.transaction(STORE, mode);
+        req = work(t.objectStore(STORE));
+      } catch (e) {
+        if (db === d) db = null;
+        try {
+          d.close();
+        } catch {
+        }
+        finish2(reject, Object.assign(e instanceof Error ? e : new Error(String(e)), { stale: true }));
+        return;
+      }
+      t.oncomplete = () => {
+        if (timedOut) recover("a slow operation finished");
+        else finish2(resolve, req ? req.result : void 0);
+      };
+      t.onabort = t.onerror = () => finish2(reject, t.error || req && req.error || new Error("Storage error"));
     })
   );
 }
-var add = (record) => tx("readwrite", (s) => s.add(record));
-var get = (id) => tx("readonly", (s) => s.get(id));
-var del = (id) => tx("readwrite", (s) => s.delete(id));
-var clear = () => tx("readwrite", (s) => s.clear());
-var count = () => tx("readonly", (s) => s.count());
-async function all() {
-  const items2 = await tx("readonly", (s) => s.getAll()) || [];
-  items2.sort((a, b) => b.created - a.created || b.id - a.id);
-  return items2;
+async function tx(mode, work, ms) {
+  try {
+    return await txOnce(mode, work, ms);
+  } catch (e) {
+    if (!e || !e.stale) throw e;
+    log("storage: reconnecting", e);
+    return txOnce(mode, work, ms);
+  }
 }
-async function latest() {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const t = db.transaction(STORE, "readonly");
-    const req = t.objectStore(STORE).openCursor(null, "prev");
-    req.onsuccess = () => resolve(req.result ? req.result.value : null);
-    req.onerror = () => reject(req.error);
+function toMemory(reason) {
+  if (state.mode === "memory") return;
+  state.mode = "memory";
+  state.reason = reason;
+  log("storage: keeping captures in memory", reason);
+  changed();
+}
+function recover(why) {
+  if (state.mode === "disk" && ![...live.values()].some((r) => r.memOnly && !r.writing)) return;
+  log("storage: disk available", why || "");
+  state.mode = "disk";
+  state.reason = "";
+  state.failures = 0;
+  for (const rec of live.values()) if (rec.memOnly && !rec.writing) queueWrite(rec);
+  changed();
+}
+var pack = (r) => ({
+  uid: r.uid,
+  type: r.type,
+  blob: r.blob,
+  thumb: r.thumb || null,
+  created: r.created,
+  w: r.w || 0,
+  h: r.h || 0,
+  duration: r.duration || 0,
+  mode: r.mode || (r.type === "video" ? "video" : "photo"),
+  size: r.size || (r.blob ? r.blob.size : 0)
+});
+function queueWrite(rec) {
+  rec.writing = true;
+  pendingWrites++;
+  writeChain = writeChain.then(() => writeOne(rec)).catch((e) => log("storage: write", e)).finally(() => {
+    rec.writing = false;
+    pendingWrites--;
+    changed();
   });
 }
+async function writeOne(rec) {
+  if (gone.has(rec.uid)) {
+    gone.delete(rec.uid);
+    live.delete(rec.uid);
+    return;
+  }
+  if (state.mode === "memory") {
+    rec.memOnly = true;
+    return;
+  }
+  const t0 = performance.now();
+  const ms = LIMITS.write + Math.round((rec.size || 0) / 1048576 * LIMITS.writePerMB);
+  try {
+    await tx("readwrite", (s) => s.put(pack(rec)), ms);
+    state.lastWriteMs = Math.round(performance.now() - t0);
+    state.failures = 0;
+    if (state.mode === "starting") state.mode = "disk";
+    rec.memOnly = false;
+    live.delete(rec.uid);
+    if (gone.has(rec.uid)) {
+      gone.delete(rec.uid);
+      await tx("readwrite", (s) => s.delete(rec.uid), LIMITS.read).catch((e) => log("storage: delete", e));
+    }
+  } catch (e) {
+    rec.memOnly = true;
+    state.failures++;
+    log("storage: could not write a capture to disk", e);
+    if (e && e.name === "QuotaExceededError") {
+      hooks.onNotice("Storage is full. New captures are kept only until the app closes: save or delete some.");
+      toMemory("storage full");
+    } else if (e && e.timeout || state.failures >= 2) toMemory(errText(e));
+  }
+}
+function notifyMemory() {
+  if (state.noticed) return;
+  state.noticed = true;
+  hooks.onNotice("Storage is not responding, so captures are kept in memory until the app closes. Save the ones you want now.");
+}
+function init(h = {}) {
+  hooks = { ...hooks, ...h };
+  openDb().then(
+    () => {
+      if (state.mode === "starting") state.mode = "disk";
+      log("storage: disk ready in " + state.openMs + " ms");
+      changed();
+      sweep().catch((e) => log("storage: sweep", e));
+      importLegacy().catch((e) => log("storage: legacy import", e));
+    },
+    (e) => toMemory(errText(e))
+  );
+}
+function add(record, uid) {
+  const created = Math.floor(record.created || Date.now());
+  const rec = { ...record, created, uid: uid || makeUid(created) };
+  rec.id = rec.uid;
+  if (!rec.size && rec.blob) rec.size = rec.blob.size;
+  live.set(rec.uid, rec);
+  if (state.mode === "memory") {
+    rec.memOnly = true;
+    notifyMemory();
+  } else queueWrite(rec);
+  changed();
+  return rec;
+}
+async function all() {
+  let disk = [];
+  if (state.mode !== "memory") {
+    try {
+      disk = await tx("readonly", (s) => s.getAll(), LIMITS.read) || [];
+      if (state.mode === "starting") state.mode = "disk";
+    } catch (e) {
+      log("storage: read", e);
+      toMemory(errText(e));
+    }
+  }
+  const out = /* @__PURE__ */ new Map();
+  for (const r of disk) {
+    if (gone.has(r.uid)) continue;
+    r.id = r.uid;
+    out.set(r.uid, r);
+  }
+  for (const r of live.values()) if (!gone.has(r.uid) && !out.has(r.uid)) out.set(r.uid, r);
+  return [...out.values()].sort((a, b) => b.created - a.created || (a.uid < b.uid ? 1 : -1));
+}
+async function get(uid) {
+  const mem = live.get(uid);
+  if (mem && !gone.has(uid)) return mem;
+  if (state.mode === "memory" || gone.has(uid)) return null;
+  try {
+    const r = await tx("readonly", (s) => s.get(uid), LIMITS.read);
+    if (r) r.id = r.uid;
+    return r || null;
+  } catch (e) {
+    log("storage: get", e);
+    return null;
+  }
+}
+async function del(uid) {
+  const rec = live.get(uid);
+  if (rec) {
+    live.delete(uid);
+    if (rec.writing) gone.add(uid);
+  }
+  if (state.mode !== "memory") {
+    try {
+      await tx("readwrite", (s) => s.delete(uid), LIMITS.read);
+    } catch (e) {
+      log("storage: delete", e);
+      if (!rec) throw e;
+    }
+  }
+  changed();
+}
+async function clear() {
+  for (const rec of live.values()) if (rec.writing) gone.add(rec.uid);
+  live.clear();
+  if (state.mode !== "memory") await tx("readwrite", (s) => s.clear(), LIMITS.read);
+  changed();
+}
+async function count() {
+  const mem = () => {
+    let n = 0;
+    for (const r of live.values()) if (!gone.has(r.uid)) n++;
+    return n;
+  };
+  if (state.mode === "memory") return mem();
+  try {
+    const keys = await tx("readonly", (s) => s.getAllKeys(), LIMITS.read) || [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const k of keys) if (!gone.has(k)) seen.add(k);
+    for (const r of live.values()) if (!gone.has(r.uid)) seen.add(r.uid);
+    return seen.size;
+  } catch (e) {
+    log("storage: count", e);
+    toMemory(errText(e));
+    return mem();
+  }
+}
+async function latest() {
+  let best = null;
+  for (const r of live.values()) if (!gone.has(r.uid) && (!best || r.uid > best.uid)) best = r;
+  if (state.mode === "memory") return best;
+  try {
+    const r = await tx(
+      "readonly",
+      (s) => {
+        const req = s.openCursor(null, "prev");
+        const box = { result: null };
+        req.onsuccess = () => {
+          box.result = req.result ? req.result.value : null;
+        };
+        return box;
+      },
+      LIMITS.read
+    );
+    if (r && !gone.has(r.uid) && (!best || r.uid > best.uid)) {
+      r.id = r.uid;
+      best = r;
+    }
+  } catch (e) {
+    log("storage: latest", e);
+    toMemory(errText(e));
+  }
+  return best;
+}
 async function sweep(now = Date.now()) {
-  const items2 = await all();
-  const old = items2.filter((i) => now - i.created > TTL_MS);
-  for (const i of old) await del(i.id);
-  return old.length;
+  let n = 0;
+  for (const r of [...live.values()]) {
+    if (now - r.created > TTL_MS) {
+      live.delete(r.uid);
+      if (r.writing) gone.add(r.uid);
+      n++;
+    }
+  }
+  if (state.mode !== "memory") {
+    await tx(
+      "readwrite",
+      (s) => {
+        const req = s.openCursor();
+        req.onsuccess = () => {
+          const c = req.result;
+          if (!c) return;
+          if (now - c.value.created > TTL_MS) {
+            c.delete();
+            n++;
+          }
+          c.continue();
+        };
+        return null;
+      },
+      LIMITS.read
+    );
+  }
+  if (n) changed();
+  return n;
+}
+function retry() {
+  if (state.mode !== "memory") return;
+  tx("readonly", (s) => s.count(), LIMITS.read).then(
+    () => recover("answered on retry"),
+    () => {
+    }
+  );
+}
+function settled() {
+  return writeChain.then(() => pendingWrites ? settled() : void 0);
+}
+function status() {
+  let memOnly = 0;
+  for (const r of live.values()) if (r.memOnly) memOnly++;
+  return { mode: state.mode, reason: state.reason, openMs: state.openMs, lastWriteMs: state.lastWriteMs, pendingWrites, inMemory: live.size, memOnly };
 }
 async function usage() {
   try {
@@ -403,6 +751,78 @@ async function requestPersistence() {
   return false;
 }
 var thumbOf = (rec) => rec.thumb || rec.poster || (rec.type === "image" ? rec.blob : null);
+function legacyTx(old, mode, work) {
+  return new Promise((resolve, reject) => {
+    let req;
+    let t;
+    try {
+      t = old.transaction("media", mode);
+      req = work(t.objectStore("media"));
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    t.oncomplete = () => resolve(req ? req.result : void 0);
+    t.onabort = t.onerror = () => reject(t.error || new Error("Storage error"));
+  });
+}
+async function importLegacy() {
+  if (typeof indexedDB.databases !== "function") return;
+  const names = await indexedDB.databases();
+  if (!names.some((d) => d.name === LEGACY_DB)) return;
+  const old = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(LEGACY_DB);
+    req.onupgradeneeded = () => {
+      try {
+        req.transaction.abort();
+      } catch {
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Could not open the previous gallery"));
+  });
+  try {
+    old.onversionchange = () => old.close();
+    if (!old.objectStoreNames.contains("media")) return;
+    const items2 = await legacyTx(old, "readonly", (s) => s.getAll()) || [];
+    if (!items2.length) return;
+    const now = Date.now();
+    const moved = [];
+    for (const i of items2) {
+      if (!i || !i.blob || !i.created || now - i.created > TTL_MS) continue;
+      const video2 = i.type === "video";
+      const created = Math.floor(i.created);
+      const uid = created.toString(36).padStart(9, "0") + "-L" + String(i.id).padStart(6, "0");
+      moved.push({
+        key: i.id,
+        rec: add(
+          {
+            type: video2 ? "video" : "image",
+            blob: i.blob,
+            thumb: i.thumb || i.poster || null,
+            created,
+            w: i.w || 0,
+            h: i.h || 0,
+            duration: i.duration || 0,
+            mode: i.mode || (video2 ? "video" : "photo"),
+            size: i.blob.size
+          },
+          uid
+        )
+      });
+    }
+    await settled();
+    const safe = moved.filter((m) => !m.rec.memOnly && !live.has(m.rec.uid)).map((m) => m.key);
+    const expired = items2.filter((i) => i && (!i.created || now - i.created > TTL_MS)).map((i) => i.id);
+    await legacyTx(old, "readwrite", (s) => {
+      for (const k of [...safe, ...expired]) if (k != null) s.delete(k);
+      return null;
+    });
+    log("storage: brought over " + safe.length + " capture(s) from the previous version");
+  } finally {
+    old.close();
+  }
+}
 
 // src/settings.js
 var KEY = "cam.settings.v2";
@@ -504,12 +924,12 @@ function load() {
   return s;
 }
 var saveTimer = 0;
-function save(state2) {
+function save(state3) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     try {
       const out = {};
-      for (const k of Object.keys(DEFAULTS)) out[k] = state2[k];
+      for (const k of Object.keys(DEFAULTS)) out[k] = state3[k];
       localStorage.setItem(KEY, JSON.stringify(out));
     } catch {
     }
@@ -517,6 +937,8 @@ function save(state2) {
 }
 
 // src/camera.js
+var APPLY_MS = 3e3;
+var apply = (track, constraints) => withTimeout(track.applyConstraints(constraints), APPLY_MS, "Camera setting");
 function waitForVideo(video2, ms = 4e3) {
   return new Promise((resolve) => {
     if (video2.readyState >= 2 && video2.videoWidth > 0) return resolve(true);
@@ -543,9 +965,9 @@ var Camera = class {
    * @param {{onLost?: () => void, onMute?: () => void, onUnmute?: () => void}} hooks
    *        onLost: the system ended the stream; onMute/onUnmute: it was interrupted / came back
    */
-  constructor(video2, hooks = {}) {
+  constructor(video2, hooks2 = {}) {
     this.video = video2;
-    this.hooks = hooks;
+    this.hooks = hooks2;
     this.q = new Queue();
     this.stream = null;
     this.track = null;
@@ -667,7 +1089,7 @@ var Camera = class {
       const video2 = this.video;
       video2.srcObject = stream;
       try {
-        await video2.play();
+        await withTimeout(video2.play(), 2500, "Preview start");
       } catch (e) {
         log("video.play", e);
       }
@@ -676,7 +1098,7 @@ var Camera = class {
       this.zoom = clamp(opts.zoom ?? 1, range.min, range.max);
       if (this.hwZoom && Math.abs(this.zoom - 1) > 1e-3) {
         try {
-          await track.applyConstraints({ advanced: [{ zoom: this.zoom }] });
+          await apply(track, { advanced: [{ zoom: this.zoom }] });
         } catch (e) {
           log("initial zoom", e);
           this.zoom = 1;
@@ -737,7 +1159,7 @@ var Camera = class {
           const track = this.track;
           if (!track || track.readyState !== "live") return;
           try {
-            await track.applyConstraints({ advanced: [{ zoom: z }] });
+            await apply(track, { advanced: [{ zoom: z }] });
           } catch (e) {
             log("zoom", z, e);
           }
@@ -757,7 +1179,7 @@ var Camera = class {
       }
       if (this.torchOn === on) return on;
       try {
-        await track.applyConstraints({ advanced: [{ torch: on }] });
+        await apply(track, { advanced: [{ torch: on }] });
         this.torchOn = on;
       } catch (e) {
         log("torch", e);
@@ -771,7 +1193,7 @@ var Camera = class {
       const track = this.track;
       if (!track || !this.canLockWb) return false;
       try {
-        await track.applyConstraints({ advanced: [{ whiteBalanceMode: on ? "manual" : "continuous" }] });
+        await apply(track, { advanced: [{ whiteBalanceMode: on ? "manual" : "continuous" }] });
         return true;
       } catch (e) {
         log("whiteBalance", e);
@@ -788,13 +1210,13 @@ var Camera = class {
       const track = this.track;
       if (!track || track.readyState !== "live" || !this.req) return false;
       try {
-        await track.applyConstraints({
+        await apply(track, {
           width: { ideal: this.req.width },
           height: { ideal: this.req.height },
           frameRate: { ideal: fps }
         });
-        if (this.hwZoom) await track.applyConstraints({ advanced: [{ zoom: this.zoom }] });
-        if (this.torchOn) await track.applyConstraints({ advanced: [{ torch: true }] });
+        if (this.hwZoom) await apply(track, { advanced: [{ zoom: this.zoom }] });
+        if (this.torchOn) await apply(track, { advanced: [{ torch: true }] });
         return true;
       } catch (e) {
         log("frameRate", fps, e);
@@ -974,7 +1396,7 @@ function filterMatrix(filter, ev = 0) {
   return m;
 }
 var isIdentity = (m) => m.every((v, i) => Math.abs(v - (i === 0 || i === 5 || i === 10 ? 1 : 0)) < 1e-6);
-function applyMatrix(canvas, m) {
+async function applyMatrix(canvas, m) {
   if (isIdentity(m)) return;
   const ctx = canvas.getContext("2d", { alpha: false });
   const W = canvas.width;
@@ -994,6 +1416,7 @@ function applyMatrix(canvas, m) {
       d[i + 2] = c0 * r + c1 * g + c2 * b + c3;
     }
     ctx.putImageData(img, 0, y);
+    if (y + strip < H) await pause();
   }
 }
 async function makeThumb(source, sw, sh, max = 360) {
@@ -1408,11 +1831,23 @@ var Lapse = class {
     this.canvas = makeCanvas(w, h);
     this.ctx = this.canvas.getContext("2d", { alpha: false });
     this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 5.5) });
+    if (this.aborted) {
+      this.abort();
+      throw new Error("Cancelled");
+    }
     this.running = true;
     this.t0 = performance.now();
     this._capture();
     this._arm();
     return this;
+  }
+  /** Give up without producing a file (start took too long, or failed half way). */
+  abort() {
+    this.aborted = true;
+    this.running = false;
+    clearTimeout(this.timer);
+    if (this.enc) this.enc.close();
+    if (this.canvas) freeCanvas(this.canvas);
   }
   _arm() {
     if (!this.running) return;
@@ -1480,11 +1915,25 @@ var SloMo = class {
     this.cctx = this.cur.getContext("2d", { alpha: false });
     this.octx = this.out.getContext("2d", { alpha: false });
     this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 7) });
+    if (this.aborted) {
+      this.abort();
+      throw new Error("Cancelled");
+    }
     this.running = true;
     this.t0 = 0;
     this.prevT = -1;
     this.loop = new FrameLoop(v, (now) => this._frame(now), { fallbackFps: 60 }).start();
     return this;
+  }
+  /** Give up without producing a file (start took too long, or failed half way). */
+  abort() {
+    this.aborted = true;
+    this.running = false;
+    if (this.loop) this.loop.stop();
+    if (this.enc) this.enc.close();
+    freeCanvas(this.prev);
+    freeCanvas(this.cur);
+    freeCanvas(this.out);
   }
   _emit(canvas) {
     this.enc.add(canvas, this.k * FRAME_US);
@@ -1822,9 +2271,10 @@ async function portraitStill(canvas, strength) {
   const seg = await loadSegmenter();
   const W = canvas.width;
   const H = canvas.height;
-  const coarse = seg.run(canvas, 0, 0, W, H);
+  const coarse = Float32Array.from(seg.run(canvas, 0, 0, W, H));
   const coverage = subjectFraction(coarse);
   if (coverage < MIN_SUBJECT) return { coverage, applied: false };
+  await pause();
   const g = fitSize(W, H, 720);
   const gc = makeCanvas(g.w, g.h);
   const gctx = gc.getContext("2d", { willReadFrequently: true, alpha: false });
@@ -1836,6 +2286,7 @@ async function portraitStill(canvas, strength) {
   const p = resampleMask(coarse, seg.ow, seg.oh, g.w, g.h);
   const q = guidedFilter(I, p, g.w, g.h, Math.max(4, Math.round(g.w / 60)), 15e-4);
   for (let i = 0; i < q.length; i++) q[i] = clamp((q[i] - 0.2) / 0.6, 0, 1);
+  await pause();
   const mc = makeCanvas(g.w, g.h);
   const mctx = mc.getContext("2d");
   const mid = mctx.createImageData(g.w, g.h);
@@ -1892,6 +2343,7 @@ async function portraitStill(canvas, strength) {
     }
   }
   bctx.putImageData(bimg, 0, 0);
+  await pause();
   const fg = makeCanvas(W, H);
   const fctx = fg.getContext("2d");
   fctx.imageSmoothingEnabled = true;
@@ -2172,9 +2624,9 @@ var Pano = class {
    * @param {HTMLVideoElement} video
    * @param {{onProgress?: Function, onWarn?: Function, onAutoStop?: Function}} hooks
    */
-  constructor(video2, hooks = {}) {
+  constructor(video2, hooks2 = {}) {
     this.video = video2;
-    this.hooks = hooks;
+    this.hooks = hooks2;
     this.loop = null;
     this.running = false;
   }
@@ -2537,6 +2989,7 @@ async function captureNight(o) {
 }
 
 // src/qr.js
+var SCAN_EVERY_MS = 600;
 var lib = null;
 var loadLib = () => lib || (lib = import("./chunk-DNQ2KKUG.js").then((m) => m.default || m));
 function safeLink(text) {
@@ -2555,10 +3008,12 @@ var QrScanner = class {
   /**
    * @param {HTMLVideoElement} video
    * @param {(text: string | null) => void} onResult called with the decoded text, or null when it leaves view
+   * @param {{idle?: () => boolean}} [opts] idle: scanning is skipped while this returns false
    */
-  constructor(video2, onResult) {
+  constructor(video2, onResult, opts = {}) {
     this.video = video2;
     this.onResult = onResult;
+    this.idle = opts.idle || (() => true);
     this.timer = 0;
     this.active = false;
     this.last = null;
@@ -2576,7 +3031,7 @@ var QrScanner = class {
       } catch (e) {
         log("qr", e);
       }
-      if (this.active) this.timer = setTimeout(tick, 380);
+      if (this.active) this.timer = setTimeout(tick, SCAN_EVERY_MS);
     };
     this.timer = setTimeout(tick, 600);
   }
@@ -2593,6 +3048,7 @@ var QrScanner = class {
     const vw = v.videoWidth;
     const vh = v.videoHeight;
     if (!vw || !vh || document.hidden) return;
+    if (!this.idle()) return;
     const jsQR = await loadLib();
     if (!this.active) return;
     const s = Math.min(1, 480 / Math.max(vw, vh));
@@ -2731,15 +3187,15 @@ function zncc(a, b) {
   mb /= n;
   let num = 0;
   let da = 0;
-  let db = 0;
+  let db2 = 0;
   for (let i = 0; i < n; i++) {
     const x = a[i] - ma;
     const y = b[i] - mb;
     num += x * y;
     da += x * x;
-    db += y * y;
+    db2 += y * y;
   }
-  return da > 1e-6 && db > 1e-6 ? num / Math.sqrt(da * db) : 0;
+  return da > 1e-6 && db2 > 1e-6 ? num / Math.sqrt(da * db2) : 0;
 }
 function matchOrientation(frameGray, photoGray, sameShape) {
   const scored = TRANSFORMS.filter((t) => (t.rot === 90 || t.rot === 270) !== sameShape).map((t) => ({
@@ -2850,9 +3306,14 @@ var items = [];
 var index = -1;
 var onChange = () => {
 };
+var pending = () => 0;
 var stageUrl = null;
-function initGallery(hooks) {
-  onChange = hooks.onChange || onChange;
+var stale = false;
+var NOTE_DISK = "Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.";
+var NOTE_MEMORY = "Storage is not responding, so these are kept in memory and will be gone when the app closes. Save the ones you want to Photos now.";
+function initGallery(hooks2) {
+  onChange = hooks2.onChange || onChange;
+  pending = hooks2.pending || pending;
   $("galclose").addEventListener("click", closeGallery);
   $("galclear").addEventListener("click", clearAll);
   $("viewback").addEventListener("click", () => closeViewer(true));
@@ -2870,25 +3331,34 @@ function badgeFor(rec) {
   if (rec.mode && rec.mode !== "photo" && MODE_LABEL[rec.mode]) return MODE_LABEL[rec.mode].toLowerCase();
   return "";
 }
+var renderSeq = 0;
 async function renderGrid() {
+  const seq = ++renderSeq;
+  stale = false;
+  let list;
+  try {
+    list = await all();
+  } catch (e) {
+    list = [];
+    log("gallery", e);
+  }
+  if (seq !== renderSeq || $("gallery").hidden) return;
+  items = list;
   freeUrls();
   const grid = $("galgrid");
   grid.textContent = "";
-  try {
-    await sweep();
-    items = await all();
-  } catch (e) {
-    items = [];
-    grid.append(el("div", { class: "empty", text: "Local storage is unavailable: " + errText(e) }));
-    return;
-  }
+  const developing = pending();
   $("galtitle").textContent = items.length ? "Gallery (" + items.length + ")" : "Gallery";
   $("galclear").disabled = !items.length;
-  if (!items.length) {
+  $("galnote").textContent = status().mode === "memory" ? NOTE_MEMORY : NOTE_DISK;
+  if (!items.length && !developing) {
     grid.append(el("div", { class: "empty", text: "Nothing captured yet" }));
     return;
   }
   const frag = document.createDocumentFragment();
+  for (let i = 0; i < Math.min(developing, 6); i++) {
+    frag.append(el("div", { class: "tile developing", "aria-label": "Being processed" }, el("i", { class: "spin small" })));
+  }
   items.forEach((rec, i) => {
     const tile = el("button", { class: "tile", "aria-label": (rec.type === "video" ? "Video " : "Photo ") + (i + 1) });
     const thumb = thumbOf(rec);
@@ -2906,7 +3376,17 @@ async function renderGrid() {
 }
 async function openGallery() {
   $("gallery").hidden = false;
+  retry();
   await renderGrid();
+  sweep().catch((e) => log("sweep", e));
+}
+function galleryChanged() {
+  if ($("gallery").hidden) return;
+  if (!$("viewer").hidden) {
+    stale = true;
+    return;
+  }
+  renderGrid();
 }
 function closeGallery() {
   closeViewer(false);
@@ -2964,7 +3444,7 @@ function closeViewer(refresh) {
   $("viewer").hidden = true;
   clearStage();
   index = -1;
-  if (refresh && !$("gallery").hidden) renderGrid();
+  if ((refresh || stale) && !$("gallery").hidden) renderGrid();
 }
 function step(d) {
   const i = index + d;
@@ -3080,6 +3560,7 @@ async function diagnostics() {
   } catch {
   }
   const u = await usage();
+  const st = status();
   const lines = [
     "build: " + (document.body.dataset.build || "?"),
     "ua: " + navigator.userAgent,
@@ -3093,6 +3574,9 @@ async function diagnostics() {
     "torch: " + !!cam.caps.torch + "  wb: " + (cam.caps.whiteBalanceMode || []).join(","),
     "features: recorder=" + recorderAvailable() + " hevc=" + hevcRecordingSupported() + " webcodecs=" + webCodecsAvailable() + " imageCapture=" + systemStillSupported() + " wasm=" + segmentationSupported() + " share=" + (typeof navigator.share === "function") + " wakeLock=" + ("wakeLock" in navigator),
     "storage: " + (u.used != null ? fmtBytes(u.used) + " of " + fmtBytes(u.quota) : "n/a"),
+    "gallery store: " + st.mode + (st.reason ? " (" + st.reason + ")" : "") + "  open=" + st.openMs + "ms  lastWrite=" + st.lastWriteMs + "ms  writing=" + st.pendingWrites + "  inMemory=" + st.inMemory,
+    "--- timings (ms) ---",
+    ...getPerf(),
     "--- log ---",
     ...getLog().slice(-40)
   ];
@@ -3104,6 +3588,7 @@ async function openSettings() {
   const body = $("setbody");
   body.textContent = "";
   $("settings").hidden = false;
+  body.append(el("p", { class: "version", text: "Camera " + (document.body.dataset.build || "") }));
   const devices = await cam.devices();
   const lens = el("select", { "aria-label": "Lens" });
   lens.append(el("option", { value: "", text: "Automatic" }));
@@ -3176,6 +3661,7 @@ async function openSettings() {
     ...group(
       "Storage and privacy",
       infoRow("In temporary gallery", n + (n === 1 ? " item" : " items") + (u.used != null ? " \xB7 " + fmtBytes(u.used) + " used" : "")),
+      status().mode === "memory" ? infoRow("Kept in", "Memory only: storage is not responding (" + status().reason + ")") : null,
       el("div", { class: "row" }, el("span", { class: "lbl" }, "Auto-delete", el("span", { class: "sub", text: "Unsaved captures are removed after 24 hours" })), wipe),
       infoRow("Network", "Captures never leave this device. The only requests load this app\u2019s own files from this site.")
     )
@@ -3199,7 +3685,7 @@ async function openSettings() {
 var video = $("v");
 var finder = $("finder");
 var fx = $("fx");
-var state = load();
+var state2 = load();
 var camera = new Camera(video, { onLost: () => onCameraLost(), onMute: () => reviveCamera(3e3), onUnmute: () => reviveTries = 0 });
 var busy = false;
 var session = null;
@@ -3220,7 +3706,7 @@ var VIDEO_KIND = ["video", "cinematic", "slomo", "lapse"];
 var RES = { 720: [1280, 720], 1080: [1920, 1080], 2160: [3840, 2160] };
 var F_STOPS = ["16", "11", "8", "5.6", "4.5", "4", "2.8", "2.2", "1.8", "1.4"];
 var ZOOM_PRESETS = [0.5, 1, 2, 3, 5];
-var isVideoKind = (m = state.mode) => VIDEO_KIND.includes(m);
+var isVideoKind = (m = state2.mode) => VIDEO_KIND.includes(m);
 var softZoom = () => camera.hwZoom ? 1 : camera.zoom;
 function modeAvailable(m) {
   switch (m) {
@@ -3237,11 +3723,11 @@ function modeAvailable(m) {
       return true;
   }
 }
-function streamSpec(mode = state.mode) {
+function streamSpec(mode = state2.mode) {
   switch (mode) {
     case "video": {
-      const r = RES[state.videoRes] || RES[1080];
-      return { width: r[0], height: r[1], fps: state.videoFps };
+      const r = RES[state2.videoRes] || RES[1080];
+      return { width: r[0], height: r[1], fps: state2.videoFps };
     }
     case "cinematic":
       return { width: 1280, height: 720, fps: 30 };
@@ -3256,32 +3742,34 @@ function streamSpec(mode = state.mode) {
   }
 }
 function persist() {
-  save(state);
+  save(state2);
 }
 var opened = { facing: null, deviceId: null };
 async function openCamera(force = false) {
   const spec = streamSpec();
-  const same = !force && camera.live && camera.req && camera.req.width === spec.width && camera.req.height === spec.height && camera.req.fps === spec.fps && opened.facing === state.facing && opened.deviceId === state.deviceId;
+  const same = !force && camera.live && camera.req && camera.req.width === spec.width && camera.req.height === spec.height && camera.req.fps === spec.fps && opened.facing === state2.facing && opened.deviceId === state2.deviceId;
   if (!same) {
     stopLoops();
+    const t0 = performance.now();
     try {
-      await camera.open({ facing: state.facing, deviceId: state.deviceId, ...spec, zoom: state.zoom });
+      await camera.open({ facing: state2.facing, deviceId: state2.deviceId, ...spec, zoom: state2.zoom });
+      perf("camera", { open: performance.now() - t0, asked: spec.width + "x" + spec.height + "@" + spec.fps, got: video.videoWidth + "x" + video.videoHeight });
     } catch (e) {
       if (e && e.message === "Superseded") return false;
       log("open failed", e);
       showStart(e);
       return false;
     }
-    if (state.deviceId && !camera.usedDevice) {
-      state.deviceId = "";
+    if (state2.deviceId && !camera.usedDevice) {
+      state2.deviceId = "";
       toast("That lens is not available; using automatic");
     }
-    if (camera.usedDevice) state.facing = camera.front ? "user" : "environment";
-    opened = { facing: state.facing, deviceId: state.deviceId };
-    if (state.wbLock && camera.canLockWb) camera.setWbLock(true);
+    if (camera.usedDevice) state2.facing = camera.front ? "user" : "environment";
+    opened = { facing: state2.facing, deviceId: state2.deviceId };
+    if (state2.wbLock && camera.canLockWb) camera.setWbLock(true);
   }
   hideStart();
-  state.zoom = camera.zoom;
+  state2.zoom = camera.zoom;
   persist();
   afterCameraReady();
   requestWake();
@@ -3290,20 +3778,20 @@ async function openCamera(force = false) {
 }
 function afterCameraReady() {
   const resOpts = videoResOptions();
-  if (!resOpts.includes(state.videoRes)) state.videoRes = resOpts[resOpts.length - 1];
-  if (!videoFpsOptions().includes(state.videoFps)) state.videoFps = 30;
+  if (!resOpts.includes(state2.videoRes)) state2.videoRes = resOpts[resOpts.length - 1];
+  if (!videoFpsOptions().includes(state2.videoFps)) state2.videoFps = 30;
   layout();
   applyPreview();
   renderTop();
   renderZoom();
   updateInfo();
   startLoops();
-  if (isVideoKind() && state.torch && camera.hasTorch) camera.setTorch(true);
+  if (isVideoKind() && state2.torch && camera.hasTorch) camera.setTorch(true);
 }
 async function onCameraLost() {
   if (counting) counting.cancel();
   burstOn = false;
-  if (session) await stopSession();
+  stopSession();
   if (document.hidden || nativeOpen) return;
   setTimeout(() => {
     if (!document.hidden && !nativeOpen && !camera.live && !camera.opening) openCamera(true);
@@ -3360,7 +3848,7 @@ function finderAspect() {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   const portrait = vw && vh ? vh >= vw : innerHeight >= innerWidth;
-  if (PHOTO_FAMILY.includes(state.mode) || state.mode === "native") return aspectValue(state.aspect, portrait);
+  if (PHOTO_FAMILY.includes(state2.mode) || state2.mode === "native") return aspectValue(state2.aspect, portrait);
   if (vw && vh) return vw / vh;
   return portrait ? 9 / 16 : 16 / 9;
 }
@@ -3378,15 +3866,15 @@ function layout() {
   finder.style.height = Math.floor(h) + "px";
 }
 function applyPreview() {
-  const z = PHOTO_FAMILY.includes(state.mode) ? softZoom() : 1;
+  const z = PHOTO_FAMILY.includes(state2.mode) ? softZoom() : 1;
   const mirrorVideo = camera.front;
   video.style.transform = (mirrorVideo ? "scaleX(-1) " : "") + (z > 1.001 ? "scale(" + z.toFixed(3) + ")" : "");
-  video.style.filter = state.mode === "photo" ? cssFilter(state.filter, state.ev) : "none";
-  const baked = state.mode === "cinematic" && camera.front && state.mirrorFront;
+  video.style.filter = state2.mode === "photo" ? cssFilter(state2.filter, state2.ev) : "none";
+  const baked = state2.mode === "cinematic" && camera.front && state2.mirrorFront;
   fx.style.transform = camera.front && !baked ? "scaleX(-1)" : "";
-  $("gridlines").hidden = !state.grid;
+  $("gridlines").hidden = !state2.grid;
   document.body.dataset.kind = isVideoKind() ? "video" : "photo";
-  document.body.dataset.mode = state.mode;
+  document.body.dataset.mode = state2.mode;
 }
 function updateInfo() {
   const info = $("info");
@@ -3397,8 +3885,8 @@ function updateInfo() {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   let text = "";
-  if (state.mode === "video" && vw) {
-    let fps = state.videoFps;
+  if (state2.mode === "video" && vw) {
+    let fps = state2.videoFps;
     try {
       const fr = camera.track.getSettings().frameRate;
       if (fr) fps = Math.round(fr);
@@ -3406,8 +3894,8 @@ function updateInfo() {
     }
     const p = Math.min(vw, vh);
     text = (p >= 2160 ? "4K" : p + "p") + " \xB7 " + fps;
-  } else if (state.mode === "slomo") text = (state.slomo === 4 ? "\xBC" : "\xBD") + "\xD7 speed";
-  else if (state.mode === "lapse") text = "Frame every " + state.lapseInterval / 1e3 + "s";
+  } else if (state2.mode === "slomo") text = (state2.slomo === 4 ? "\xBC" : "\xBD") + "\xD7 speed";
+  else if (state2.mode === "lapse") text = "Frame every " + state2.lapseInterval / 1e3 + "s";
   info.textContent = text;
   info.hidden = !text;
 }
@@ -3440,20 +3928,20 @@ function ctl(id, label, iconName, opts = {}) {
   return b;
 }
 function cycle(key, values) {
-  const i = values.indexOf(state[key]);
-  state[key] = values[(i + 1) % values.length];
+  const i = values.indexOf(state2[key]);
+  state2[key] = values[(i + 1) % values.length];
   persist();
 }
 function renderTop() {
   const top = $("top");
   top.textContent = "";
-  const m = state.mode;
+  const m = state2.mode;
   const items2 = [];
   if (m === "photo" || m === "portrait") {
     const can = camera.hasTorch || camera.front;
     items2.push(
-      ctl("flash", state.flash === "off" ? "Off" : state.flash === "auto" ? "Auto" : "On", "flash", {
-        on: state.flash !== "off" && can,
+      ctl("flash", state2.flash === "off" ? "Off" : state2.flash === "auto" ? "Auto" : "On", "flash", {
+        on: state2.flash !== "off" && can,
         disabled: !can,
         aria: "Flash",
         tap: () => {
@@ -3465,15 +3953,15 @@ function renderTop() {
   }
   if (isVideoKind(m)) {
     items2.push(
-      ctl("torch", state.torch && camera.hasTorch ? "On" : "Off", "torch", {
-        on: state.torch && camera.hasTorch,
+      ctl("torch", state2.torch && camera.hasTorch ? "On" : "Off", "torch", {
+        on: state2.torch && camera.hasTorch,
         disabled: !camera.hasTorch,
         aria: "Light",
         duringSession: true,
         tap: async () => {
-          state.torch = !state.torch;
-          await camera.setTorch(state.torch);
-          state.torch = camera.torchOn;
+          state2.torch = !state2.torch;
+          await camera.setTorch(state2.torch);
+          state2.torch = camera.torchOn;
           renderTop();
         }
       })
@@ -3481,15 +3969,15 @@ function renderTop() {
   }
   if (PHOTO_FAMILY.includes(m)) {
     items2.push(
-      ctl("timer", state.timer ? state.timer + "s" : "Off", "timer", {
-        on: !!state.timer,
+      ctl("timer", state2.timer ? state2.timer + "s" : "Off", "timer", {
+        on: !!state2.timer,
         aria: "Self-timer",
         tap: () => {
           cycle("timer", [0, 3, 5, 10]);
           renderTop();
         }
       }),
-      ctl("aspect", state.aspect, "aspect", {
+      ctl("aspect", state2.aspect, "aspect", {
         aria: "Aspect ratio",
         tap: () => {
           cycle("aspect", ["4:3", "16:9", "1:1"]);
@@ -3501,13 +3989,13 @@ function renderTop() {
   }
   if (m === "photo") {
     items2.push(
-      ctl("filter", state.filter === "none" ? "" : FILTERS[state.filter].label, "filter", {
-        on: state.filter !== "none",
+      ctl("filter", state2.filter === "none" ? "" : FILTERS[state2.filter].label, "filter", {
+        on: state2.filter !== "none",
         aria: "Filter",
         tap: () => toggleTray("filter")
       }),
-      ctl("ev", state.ev === 0 ? "EV" : (state.ev > 0 ? "+" : "") + state.ev.toFixed(1), null, {
-        on: state.ev !== 0,
+      ctl("ev", state2.ev === 0 ? "EV" : (state2.ev > 0 ? "+" : "") + state2.ev.toFixed(1), null, {
+        on: state2.ev !== 0,
         aria: "Exposure",
         tap: () => toggleTray("ev")
       })
@@ -3515,14 +4003,14 @@ function renderTop() {
   }
   if (m === "portrait" || m === "cinematic") {
     items2.push(
-      ctl("depth", "\u0192/" + F_STOPS[state.depth - 1], null, { aria: "Background blur", duringSession: true, tap: () => toggleTray("depth") })
+      ctl("depth", "\u0192/" + F_STOPS[state2.depth - 1], null, { aria: "Background blur", duringSession: true, tap: () => toggleTray("depth") })
     );
   }
   if (m === "video") {
     const res = videoResOptions();
     const fps = videoFpsOptions();
     items2.push(
-      ctl("res", state.videoRes === "2160" ? "4K" : state.videoRes === "1080" ? "HD" : "720p", null, {
+      ctl("res", state2.videoRes === "2160" ? "4K" : state2.videoRes === "1080" ? "HD" : "720p", null, {
         aria: "Resolution",
         tap: () => {
           cycle("videoRes", res);
@@ -3530,7 +4018,7 @@ function renderTop() {
           openCamera();
         }
       }),
-      ctl("fps", String(state.videoFps), null, {
+      ctl("fps", String(state2.videoFps), null, {
         aria: "Frames per second",
         tap: () => {
           cycle("videoFps", fps);
@@ -3542,7 +4030,7 @@ function renderTop() {
   }
   if (m === "slomo") {
     items2.push(
-      ctl("speed", state.slomo === 4 ? "\xBC\xD7" : "\xBD\xD7", null, {
+      ctl("speed", state2.slomo === 4 ? "\xBC\xD7" : "\xBD\xD7", null, {
         aria: "Slow-motion speed",
         tap: () => {
           cycle("slomo", [2, 4]);
@@ -3554,7 +4042,7 @@ function renderTop() {
   }
   if (m === "lapse") {
     items2.push(
-      ctl("interval", state.lapseInterval / 1e3 + "s", "timer", {
+      ctl("interval", state2.lapseInterval / 1e3 + "s", "timer", {
         aria: "Time-lapse interval",
         tap: () => {
           cycle("lapseInterval", [500, 1e3, 2e3, 5e3]);
@@ -3566,7 +4054,7 @@ function renderTop() {
   }
   if (m === "native") {
     items2.push(
-      ctl("kind", state.nativeKind === "video" ? "Video" : "Photo", null, {
+      ctl("kind", state2.nativeKind === "video" ? "Video" : "Photo", null, {
         aria: "System camera capture type",
         tap: () => {
           cycle("nativeKind", ["photo", "video"]);
@@ -3620,9 +4108,9 @@ function toggleTray(id) {
   if (id === "filter") {
     const chips = el("div", { class: "chips" });
     for (const [key, f] of Object.entries(FILTERS)) {
-      const c = el("button", { class: "chip" + (state.filter === key ? " on" : ""), text: f.label });
+      const c = el("button", { class: "chip" + (state2.filter === key ? " on" : ""), text: f.label });
       c.addEventListener("click", () => {
-        state.filter = key;
+        state2.filter = key;
         persist();
         chips.querySelectorAll(".chip").forEach((n) => n.classList.toggle("on", n === c));
         applyPreview();
@@ -3634,10 +4122,10 @@ function toggleTray(id) {
   } else if (id === "ev") {
     const label = el("span", { class: "traylabel" });
     const range = el("input", { type: "range", min: "-2", max: "2", step: "0.1", "aria-label": "Exposure" });
-    range.value = String(state.ev);
-    const show = () => label.textContent = "Exposure " + (state.ev > 0 ? "+" : "") + state.ev.toFixed(1);
+    range.value = String(state2.ev);
+    const show = () => label.textContent = "Exposure " + (state2.ev > 0 ? "+" : "") + state2.ev.toFixed(1);
     range.addEventListener("input", () => {
-      state.ev = Math.round(Number(range.value) * 10) / 10;
+      state2.ev = Math.round(Number(range.value) * 10) / 10;
       persist();
       show();
       applyPreview();
@@ -3645,7 +4133,7 @@ function toggleTray(id) {
     range.addEventListener("change", renderTopKeepTray);
     const reset = el("button", { class: "chip", text: "Reset" });
     reset.addEventListener("click", () => {
-      state.ev = 0;
+      state2.ev = 0;
       range.value = "0";
       persist();
       show();
@@ -3657,10 +4145,10 @@ function toggleTray(id) {
   } else if (id === "depth") {
     const label = el("span", { class: "traylabel" });
     const range = el("input", { type: "range", min: "1", max: "10", step: "1", "aria-label": "Background blur" });
-    range.value = String(state.depth);
-    const show = () => label.textContent = "Background blur \u0192/" + F_STOPS[state.depth - 1];
+    range.value = String(state2.depth);
+    const show = () => label.textContent = "Background blur \u0192/" + F_STOPS[state2.depth - 1];
     range.addEventListener("input", () => {
-      state.depth = clamp(Math.round(Number(range.value)), 1, 10);
+      state2.depth = clamp(Math.round(Number(range.value)), 1, 10);
       persist();
       show();
     });
@@ -3677,7 +4165,7 @@ function renderTopKeepTray() {
 function zoomUsable() {
   if (!camera.live) return false;
   if (session && session.kind === "pano") return false;
-  return camera.hwZoom || PHOTO_FAMILY.includes(state.mode);
+  return camera.hwZoom || PHOTO_FAMILY.includes(state2.mode);
 }
 function zoomLabel(z) {
   const v = Math.round(z * 10) / 10;
@@ -3687,7 +4175,7 @@ var zoomSliderOpen = false;
 function renderZoom() {
   const box = $("zoom");
   box.textContent = "";
-  if (!zoomUsable() || state.mode === "native") return;
+  if (!zoomUsable() || state2.mode === "native") return;
   const { min, max } = camera.zoomRange;
   const presets = ZOOM_PRESETS.filter((p) => p >= min - 0.01 && p <= max + 0.01);
   if (!presets.includes(1) && min <= 1 && max >= 1) presets.push(1);
@@ -3721,7 +4209,7 @@ function renderZoom() {
 }
 function setZoom(z, fromSlider = false) {
   if (!zoomUsable()) return;
-  state.zoom = camera.setZoom(z);
+  state2.zoom = camera.setZoom(z);
   persist();
   applyPreview();
   if (fromSlider) {
@@ -3745,7 +4233,7 @@ finder.addEventListener("pointermove", (e) => {
   if (pinch && pointers.size === 2) {
     const d = pinchDist();
     if (pinch.d > 8 && zoomUsable()) {
-      state.zoom = camera.setZoom(pinch.z * (d / pinch.d));
+      state2.zoom = camera.setZoom(pinch.z * (d / pinch.d));
       applyPreview();
       const on = document.querySelector(".zchip.on");
       if (on) on.textContent = zoomLabel(camera.zoom);
@@ -3771,7 +4259,7 @@ function renderModes() {
   nav.textContent = "";
   for (const m of MODES) {
     if (!modeAvailable(m)) continue;
-    const b = el("button", { class: "mode" + (m === state.mode ? " on" : ""), text: MODE_LABEL[m], data: { mode: m } });
+    const b = el("button", { class: "mode" + (m === state2.mode ? " on" : ""), text: MODE_LABEL[m], data: { mode: m } });
     b.addEventListener("click", () => setMode(m));
     nav.append(b);
   }
@@ -3782,12 +4270,12 @@ function centerMode(smooth = true) {
   if (on && on.scrollIntoView) on.scrollIntoView({ inline: "center", block: "nearest", behavior: smooth ? "smooth" : "auto" });
 }
 async function setMode(m) {
-  if (m === state.mode || session || busy || counting) return;
+  if (m === state2.mode || session || busy || counting) return;
   if (!modeAvailable(m)) return;
   closeTray();
   zoomSliderOpen = false;
-  if (isVideoKind(state.mode) && !isVideoKind(m) && camera.torchOn) camera.setTorch(false);
-  state.mode = m;
+  if (isVideoKind(state2.mode) && !isVideoKind(m) && camera.torchOn) camera.setTorch(false);
+  state2.mode = m;
   persist();
   $("modes").querySelectorAll(".mode").forEach((n) => n.classList.toggle("on", n.dataset.mode === m));
   centerMode();
@@ -3798,12 +4286,12 @@ async function setMode(m) {
   showHint(MODE_HINT[m] || "", 3500);
   await openCamera();
 }
-var qr = new QrScanner(video, onQr);
+var qr = new QrScanner(video, onQr, { idle: () => !busy && !session && darkroom.pending === 0 });
 var qrText = null;
 function onQr(text) {
   qrText = text;
   const box = $("qr");
-  if (!text || state.mode !== "photo") {
+  if (!text || state2.mode !== "photo") {
     box.hidden = true;
     return;
   }
@@ -3830,9 +4318,9 @@ $("qrcopy").addEventListener("click", async () => {
 });
 function startLoops() {
   if (galleryOpen() || settingsOpen()) return;
-  if (state.mode === "photo" && state.qr && camera.live) qr.start();
+  if (state2.mode === "photo" && state2.qr && camera.live) qr.start();
   else qr.stop();
-  if ((state.mode === "portrait" || state.mode === "cinematic") && camera.live) startFx();
+  if ((state2.mode === "portrait" || state2.mode === "cinematic") && camera.live) startFx();
   else stopFx();
 }
 function stopLoops() {
@@ -3867,7 +4355,7 @@ async function startFx() {
     return;
   }
   if (token !== fxToken) return;
-  showHint(state.mode === "cinematic" ? "Keeps the person sharp and blurs the background" : "Works on people: keep the subject within about 2 m", 3500);
+  showHint(state2.mode === "cinematic" ? "Keeps the person sharp and blurs the background" : "Works on people: keep the subject within about 2 m", 3500);
   const blur = new LiveBlur(seg);
   const ctx = fx.getContext("2d");
   const run = { blur, loop: null, locked: false, cost: 0 };
@@ -3880,7 +4368,7 @@ async function startFx() {
       const began = performance.now();
       let crop;
       let dims;
-      if (state.mode === "cinematic") {
+      if (state2.mode === "cinematic") {
         if (run.locked) {
           crop = cropRect(vw, vh, fx.width / fx.height, 1);
           dims = { w: fx.width, h: fx.height };
@@ -3889,7 +4377,7 @@ async function startFx() {
           dims = fitDims(vw, vh, 1280);
         }
       } else {
-        crop = cropRect(vw, vh, aspectValue(state.aspect, vh > vw), softZoom());
+        crop = cropRect(vw, vh, aspectValue(state2.aspect, vh > vw), softZoom());
         dims = fitDims(crop.sw, crop.sh, 960);
       }
       if (fx.width !== dims.w || fx.height !== dims.h) {
@@ -3897,11 +4385,11 @@ async function startFx() {
         fx.height = dims.h;
         blur.reset();
       }
-      const bake = state.mode === "cinematic" && camera.front && state.mirrorFront;
+      const bake = state2.mode === "cinematic" && camera.front && state2.mirrorFront;
       blur.render(ctx, fx.width, fx.height, video, crop, {
         mirror: bake,
-        strength: state.depth,
-        segEvery: state.mode === "cinematic" ? 2 : 1
+        strength: state2.depth,
+        segEvery: state2.mode === "cinematic" ? 2 : 1
       });
       if (blur.frame % 30 === 0 && blur.frame > 30) {
         if (!blur.active && !run.told) {
@@ -3920,42 +4408,149 @@ async function startFx() {
   fxRun = run;
   fx.hidden = false;
 }
+var MAX_WAITING = 2;
+var MIC_WAIT_MS = 15e3;
+var ENCODER_WAIT_MS = 12e3;
+var darkroom = {
+  pending: 0,
+  // jobs not finished yet
+  waiting: 0,
+  // full-size canvases held by photo jobs
+  chain: Promise.resolve(),
+  // photo jobs run one after another (encoding is processor work)
+  waiters: [],
+  /**
+   * @param {string} what noun used in the error message ("photo", "video")
+   * @param {() => Promise<void>} fn
+   * @param {{photo?: boolean}} o photo jobs are serialised and count against MAX_WAITING; the others
+   *        (finishing a recording is mostly waiting for the system) start right away
+   */
+  run(what, fn, o = {}) {
+    this.pending++;
+    if (o.photo) this.waiting++;
+    showWorking();
+    const work = async () => {
+      try {
+        await fn();
+      } catch (e) {
+        log("darkroom: " + what + " failed", e);
+        toast("Could not save that " + what + ": " + errText(e), 4500);
+        refreshGalleryButton();
+      } finally {
+        this.pending--;
+        if (o.photo) this.waiting--;
+        for (const w of this.waiters.splice(0)) w();
+        showWorking();
+      }
+    };
+    if (o.photo) {
+      this.chain = this.chain.then(work);
+      return this.chain;
+    }
+    return work();
+  },
+  /** Resolves when another full-size photo may be taken. */
+  async room() {
+    while (this.waiting >= MAX_WAITING) await new Promise((r) => this.waiters.push(r));
+  },
+  /** Resolves when nothing is being developed. */
+  async idle() {
+    while (this.pending > 0) await new Promise((r) => this.waiters.push(r));
+  }
+};
+function showWorking() {
+  $("gal").classList.toggle("working", darkroom.pending > 0);
+  if (darkroom.pending === 0) galleryChanged();
+}
+var galleryUrl = null;
+var galleryStamp = 0;
 async function refreshGalleryButton() {
-  const btn = $("gal");
+  const stamp = ++galleryStamp;
   try {
     const [n, last] = await Promise.all([count(), latest()]);
+    if (stamp !== galleryStamp) return;
     $("galcount").textContent = n ? String(n) : "";
-    if (refreshGalleryButton.url) URL.revokeObjectURL(refreshGalleryButton.url);
-    refreshGalleryButton.url = null;
     const thumb = last && thumbOf(last);
-    if (thumb) {
-      refreshGalleryButton.url = URL.createObjectURL(thumb);
-      btn.style.backgroundImage = 'url("' + refreshGalleryButton.url + '")';
-    } else btn.style.backgroundImage = "";
+    const old = galleryUrl;
+    galleryUrl = thumb ? URL.createObjectURL(thumb) : null;
+    $("gal").style.backgroundImage = galleryUrl ? 'url("' + galleryUrl + '")' : "";
+    if (old) URL.revokeObjectURL(old);
+    if (darkroom.pending === 0) $("galprev").hidden = true;
   } catch (e) {
     log("gallery button", e);
   }
 }
-async function saveImageCanvas(canvas, mode) {
-  const blob = await canvasToBlob(canvas, "image/jpeg", state.jpegQ);
-  const thumb = await makeThumb(canvas, canvas.width, canvas.height);
-  await add({ type: "image", blob, thumb, created: Date.now(), w: canvas.width, h: canvas.height, mode, size: blob.size });
-  refreshGalleryButton();
+function showInstant(source, sw, sh) {
+  if (!sw || !sh) return;
+  try {
+    const c = $("galprev");
+    const side = Math.min(sw, sh);
+    c.getContext("2d", { alpha: false }).drawImage(source, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, c.width, c.height);
+    c.hidden = false;
+  } catch (e) {
+    log("instant preview", e);
+  }
 }
-async function saveVideoBlob(blob, meta) {
-  if (!blob || blob.size < 800) throw new Error("The recording came out empty");
-  await add({
-    type: "video",
-    blob,
-    thumb: meta.thumb || null,
-    created: Date.now(),
-    w: meta.w || 0,
-    h: meta.h || 0,
-    duration: Math.round(meta.duration || 0),
-    mode: meta.mode,
-    size: blob.size
-  });
+function onStoreChange() {
   refreshGalleryButton();
+  galleryChanged();
+}
+function develop(canvas, mode, o = {}) {
+  const created = o.created || Date.now();
+  const quality = state2.jpegQ;
+  const taken = performance.now();
+  showInstant(canvas, canvas.width, canvas.height);
+  darkroom.run(
+    "photo",
+    async () => {
+      try {
+        await frames(2);
+        const t0 = performance.now();
+        if (o.portrait) {
+          const r = await portraitStill(canvas, o.portrait);
+          log("portrait", { coverage: +r.coverage.toFixed(3), applied: r.applied });
+          if (!r.applied) toast("No person found, so the photo was saved without blur", 3600);
+        }
+        if (o.matrix) await applyMatrix(canvas, o.matrix);
+        const t1 = performance.now();
+        const blob = await withTimeout(canvasToBlob(canvas, "image/jpeg", quality), 15e3, "Encoding the photo");
+        const t2 = performance.now();
+        const thumb = await makeThumb(canvas, canvas.width, canvas.height);
+        add({ type: "image", blob, thumb, created, w: canvas.width, h: canvas.height, mode, size: blob.size });
+        perf(mode, {
+          size: (canvas.width * canvas.height / 1e6).toFixed(1) + "MP",
+          queued: t0 - taken,
+          effects: t1 - t0,
+          encode: t2 - t1,
+          thumb: performance.now() - t2,
+          kb: Math.round(blob.size / 1024)
+        });
+      } finally {
+        freeCanvas(canvas);
+      }
+    },
+    { photo: true }
+  );
+}
+function developVideo(mode, finish2, meta) {
+  const t0 = performance.now();
+  darkroom.run("video", async () => {
+    const out = await withTimeout(finish2(), 2e4, "Finishing the recording");
+    const blob = out && out.blob;
+    if (!blob || blob.size < 800) throw new Error("the recording came out empty");
+    add({
+      type: "video",
+      blob,
+      thumb: meta.thumb || null,
+      created: meta.created,
+      w: out.w || meta.w || 0,
+      h: out.h || meta.h || 0,
+      duration: Math.round(out.duration ?? meta.duration ?? 0),
+      mode,
+      size: blob.size
+    });
+    perf(mode, { finish: performance.now() - t0, mb: (blob.size / 1048576).toFixed(1) });
+  });
 }
 function blink() {
   const s = $("shade");
@@ -3970,14 +4565,14 @@ function frameParams() {
   return {
     vw,
     vh,
-    ar: aspectValue(state.aspect, vh > vw),
+    ar: aspectValue(state2.aspect, vh > vw),
     zoom: softZoom(),
-    mirror: camera.front && state.mirrorFront
+    mirror: camera.front && state2.mirrorFront
   };
 }
 async function flashOn(burst) {
-  if (burst || state.flash === "off") return null;
-  if (state.flash === "auto" && meanLuma(video) > 52) return null;
+  if (burst || state2.flash === "off") return null;
+  if (state2.flash === "auto" && meanLuma(video) > 52) return null;
   if (camera.hasTorch) {
     await camera.setTorch(true);
     await sleep(480);
@@ -4006,58 +4601,47 @@ async function grabStill(burst = false, readback = false) {
   return canvas;
 }
 async function shootPhoto(burst = false) {
-  const matrix = filterMatrix(state.filter, state.ev);
-  if (!burst && state.sysStill && systemStillSupported()) {
+  const matrix = filterMatrix(state2.filter, state2.ev);
+  const plain = isIdentity(matrix);
+  const created = Date.now();
+  const t0 = performance.now();
+  if (!burst && state2.sysStill && systemStillSupported()) {
     const p = frameParams();
-    const sys = await systemStill({ camera, video, flash: state.flash });
+    const sys = await systemStill({ camera, video, flash: state2.flash });
     if (sys) {
       blink();
       try {
         const swap = sys.t.rot === 90 || sys.t.rot === 270;
         const ow = swap ? sys.h : sys.w;
         const oh = swap ? sys.w : sys.h;
-        const untouched = sys.t.rot === 0 && !sys.t.flip && !p.mirror && p.zoom === 1 && isIdentity(matrix) && Math.abs(ow / oh - p.ar) < 0.012;
+        const untouched = sys.t.rot === 0 && !sys.t.flip && !p.mirror && p.zoom === 1 && plain && Math.abs(ow / oh - p.ar) < 0.012;
         if (untouched) {
           const thumb = await makeThumb(sys.img, sys.w, sys.h);
-          await add({ type: "image", blob: sys.blob, thumb, created: Date.now(), w: sys.w, h: sys.h, mode: "photo", size: sys.blob.size });
-          refreshGalleryButton();
+          add({ type: "image", blob: sys.blob, thumb, created, w: sys.w, h: sys.h, mode: "photo", size: sys.blob.size });
           return;
         }
         const oriented = orient(sys.img, sys.w, sys.h, sys.t);
-        const canvas2 = grab(oriented, ow, oh, { ar: p.ar, zoom: p.zoom, mirror: p.mirror, readback: !isIdentity(matrix) });
+        const canvas2 = grab(oriented, ow, oh, { ar: p.ar, zoom: p.zoom, mirror: p.mirror, readback: !plain });
         freeCanvas(oriented);
-        applyMatrix(canvas2, matrix);
-        await saveImageCanvas(canvas2, "photo");
-        freeCanvas(canvas2);
+        develop(canvas2, "photo", { matrix: plain ? null : matrix, created });
         return;
       } finally {
         sys.release();
       }
     }
   }
-  const canvas = await grabStill(burst, !isIdentity(matrix));
-  try {
-    applyMatrix(canvas, matrix);
-    await saveImageCanvas(canvas, burst ? "burst" : "photo");
-  } finally {
-    freeCanvas(canvas);
-  }
+  const canvas = await grabStill(burst, !plain);
+  perf("shutter", { grab: performance.now() - t0 });
+  develop(canvas, burst ? "burst" : "photo", { matrix: plain ? null : matrix, created });
 }
 async function shootPortrait() {
+  const created = Date.now();
   const canvas = await grabStill(false);
-  try {
-    setBusy("Blurring background\u2026");
-    await sleep(30);
-    const r = await portraitStill(canvas, state.depth);
-    log("portrait", { coverage: +r.coverage.toFixed(3), applied: r.applied });
-    if (!r.applied) toast("No person found, so the photo was saved without blur", 3600);
-    await saveImageCanvas(canvas, "portrait");
-  } finally {
-    freeCanvas(canvas);
-  }
+  develop(canvas, "portrait", { portrait: state2.depth, created });
 }
 async function shootNight() {
   const p = frameParams();
+  const t0 = performance.now();
   setBusy("Hold still\u2026");
   const { canvas, used } = await captureNight({
     video,
@@ -4070,20 +4654,17 @@ async function shootNight() {
     onProgress: (done, total) => $("busytext").textContent = "Hold still\u2026 " + done + "/" + total
   });
   blink();
-  try {
-    setBusy("Processing\u2026");
-    await sleep(20);
-    await saveImageCanvas(canvas, "night");
-    log("night saved", { used });
-  } finally {
-    freeCanvas(canvas);
-  }
+  perf("night capture", { frames: used, ms: performance.now() - t0 });
+  develop(canvas, "night", { created: Date.now() });
 }
 async function guarded(fn) {
   if (busy) return;
   busy = true;
-  document.body.classList.add("busy");
   try {
+    if (darkroom.waiting >= MAX_WAITING) {
+      document.body.classList.add("busy");
+      await darkroom.room();
+    }
     await fn();
   } catch (e) {
     log("capture failed", e);
@@ -4095,8 +4676,8 @@ async function guarded(fn) {
   }
 }
 async function runTimed(fn) {
-  if (state.timer > 0) {
-    const ok = await countdown(state.timer);
+  if (state2.timer > 0) {
+    const ok = await countdown(state2.timer);
     if (!ok) return;
   }
   await guarded(fn);
@@ -4124,13 +4705,15 @@ function countdown(seconds) {
   });
 }
 async function startBurst() {
-  if (busy || session || counting || state.mode !== "photo" || !camera.live) return;
+  if (busy || session || counting || state2.mode !== "photo" || !camera.live) return;
   burstOn = true;
   busy = true;
   let n = 0;
   const info = $("info");
   try {
     while (burstOn && n < 60) {
+      await darkroom.room();
+      if (!burstOn) break;
       await shootPhoto(true);
       n++;
       info.textContent = n + (n === 1 ? " shot" : " shots");
@@ -4164,34 +4747,37 @@ function setRecordingUi(on) {
   renderZoom();
   updateInfo();
 }
-async function stopSession() {
+function stopSession() {
   if (!session) return;
   const s = session;
-  if (s.stopping) return;
-  s.stopping = true;
-  setBusy(s.kind === "pano" ? "Stitching\u2026" : "Saving\u2026");
+  session = null;
+  setRecordingUi(false);
   try {
-    await s.stop();
+    s.stop();
   } catch (e) {
     log("session stop failed", e);
     toast(errText(e), 4e3);
-  } finally {
-    session = null;
-    setRecordingUi(false);
-    setBusy(null);
-    busy = false;
   }
 }
 async function posterThumb() {
   try {
-    return await makeThumb(video, video.videoWidth, video.videoHeight);
+    return await withTimeout(makeThumb(video, video.videoWidth, video.videoHeight), 1500, "Thumbnail");
   } catch {
     return null;
   }
 }
 async function micTrack() {
-  if (!state.audio) return { stream: null, track: null };
-  const stream = await openMic();
+  if (!state2.audio) return { stream: null, track: null };
+  const pending2 = openMic();
+  let stream;
+  try {
+    stream = await withTimeout(pending2, MIC_WAIT_MS, "Microphone");
+  } catch (e) {
+    log("mic", e);
+    pending2.then(stopStream);
+    toast("Recording without sound (the microphone did not answer)");
+    return { stream: null, track: null };
+  }
   if (!stream) {
     toast("Recording without sound (microphone not allowed)");
     return { stream: null, track: null };
@@ -4202,9 +4788,10 @@ async function startVideo() {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw) throw new Error("The camera is not ready yet");
-  const thumb = await posterThumb();
-  const mic = await micTrack();
-  let fps = state.videoFps;
+  const created = Date.now();
+  const tap = performance.now();
+  const [thumb, mic] = await Promise.all([posterThumb(), micTrack()]);
+  let fps = state2.videoFps;
   try {
     fps = Math.round(camera.track.getSettings().frameRate) || fps;
   } catch {
@@ -4214,26 +4801,27 @@ async function startVideo() {
   let rec = null;
   let w = vw;
   let h = vh;
+  let me = null;
   const begin = () => {
     let videoTrack = camera.track;
     w = vw;
     h = vh;
     if (useCanvas) {
       const d = fitDims(vw, vh, 1920);
-      const mirror = state.mirrorFront;
+      const mirror = state2.mirrorFront;
       feed = new CanvasFeed({ video, width: d.w, height: d.h, fps: Math.min(30, fps), draw: (ctx, W, H) => drawCover(ctx, video, W, H, mirror) });
       videoTrack = feed.start();
       w = d.w;
       h = d.h;
     }
-    const mime = pickMime({ hevc: state.hevc, audio: !!mic.track });
+    const mime = pickMime({ hevc: state2.hevc, audio: !!mic.track });
     rec = new Recording({
       videoTrack,
       audioTrack: mic.track,
       mime,
-      videoBits: videoBitrate(w, h, useCanvas ? Math.min(30, fps) : fps, state.hevc && mime.includes("hvc1")),
+      videoBits: videoBitrate(w, h, useCanvas ? Math.min(30, fps) : fps, state2.hevc && mime.includes("hvc1")),
       onStall: () => {
-        if (!useCanvas || !session || session.stopping) return;
+        if (!useCanvas || !me || session !== me) return;
         log("canvas recording stalled; falling back to the camera track");
         try {
           rec.rec && rec.rec.state !== "inactive" && rec.rec.stop();
@@ -4262,22 +4850,40 @@ async function startVideo() {
     throw e;
   }
   let t0 = performance.now();
-  session = {
+  perf("video start", { ms: t0 - tap, sound: mic.track ? "yes" : "no", source: useCanvas ? "canvas" : "camera" });
+  me = session = {
     kind: "video",
     hud: () => fmtTime((performance.now() - t0) / 1e3),
-    stop: async () => {
-      const out = await rec.stop();
-      if (feed) feed.stop();
-      stopStream(mic.stream);
-      await saveVideoBlob(out.blob, { thumb, duration: (performance.now() - t0) / 1e3, w, h, mode: "video" });
+    stop: () => {
+      const duration = (performance.now() - t0) / 1e3;
+      const usedFeed = feed;
+      const size = { w, h };
+      const file = rec.stop();
+      showInstant(video, video.videoWidth, video.videoHeight);
+      developVideo(
+        "video",
+        async () => {
+          try {
+            return { ...await file, duration, ...size };
+          } finally {
+            if (usedFeed) usedFeed.stop();
+            stopStream(mic.stream);
+          }
+        },
+        { thumb, created, duration, ...size }
+      );
     }
   };
   setRecordingUi(true);
 }
 async function startCinematic() {
   if (!fxRun) throw new Error("Background blur is still loading");
-  const thumb = await posterThumb();
-  const mic = await micTrack();
+  const created = Date.now();
+  const [thumb, mic] = await Promise.all([posterThumb(), micTrack()]);
+  if (!fxRun) {
+    stopStream(mic.stream);
+    throw new Error("Background blur is still loading");
+  }
   fxRun.locked = true;
   const run = fxRun;
   const stream = fx.captureStream(30);
@@ -4298,62 +4904,95 @@ async function startCinematic() {
   session = {
     kind: "cinematic",
     hud: () => fmtTime((performance.now() - t0) / 1e3),
-    stop: async () => {
-      const out = await rec.stop();
+    stop: () => {
+      const duration = (performance.now() - t0) / 1e3;
+      const file = rec.stop();
       run.locked = false;
-      stopStream(stream);
-      stopStream(mic.stream);
-      await saveVideoBlob(out.blob, { thumb, duration: (performance.now() - t0) / 1e3, w, h, mode: "cinematic" });
+      showInstant(fx, fx.width, fx.height);
+      developVideo(
+        "cinematic",
+        async () => {
+          try {
+            return { ...await file, duration, w, h };
+          } finally {
+            stopStream(stream);
+            stopStream(mic.stream);
+          }
+        },
+        { thumb, created, duration, w, h }
+      );
     }
   };
   setRecordingUi(true);
 }
 async function startSloMo() {
+  const created = Date.now();
   const thumb = await posterThumb();
   const slo = new SloMo({
     video,
-    factor: state.slomo,
-    mirror: camera.front && state.mirrorFront,
+    factor: state2.slomo,
+    mirror: camera.front && state2.mirrorFront,
     onLimit: () => {
       toast("Slo-mo clips are limited to 20 seconds");
       stopSession();
     }
   });
-  await slo.start();
+  try {
+    await withTimeout(slo.start(), ENCODER_WAIT_MS, "Video encoder");
+  } catch (e) {
+    slo.abort();
+    throw e;
+  }
   session = {
     kind: "slomo",
-    hud: () => fmtTime(slo.seconds) + " \u2192 " + fmtTime(slo.seconds * state.slomo),
-    stop: async () => {
-      const out = await slo.stop();
-      log("slomo", { sourceFps: Math.round(out.sourceFps), blended: out.blended, frames: out.frames });
-      await saveVideoBlob(out.blob, { thumb, duration: out.duration, w: out.w, h: out.h, mode: "slomo" });
+    hud: () => fmtTime(slo.seconds) + " \u2192 " + fmtTime(slo.seconds * state2.slomo),
+    stop: () => {
+      showInstant(video, video.videoWidth, video.videoHeight);
+      const file = slo.stop();
+      developVideo(
+        "slomo",
+        async () => {
+          const out = await file;
+          log("slomo", { sourceFps: Math.round(out.sourceFps), blended: out.blended, frames: out.frames });
+          return out;
+        },
+        { thumb, created }
+      );
     }
   };
   setRecordingUi(true);
 }
 async function startLapse() {
+  const created = Date.now();
   const thumb = await posterThumb();
   const lapse = new Lapse({
     video,
-    interval: state.lapseInterval,
-    mirror: camera.front && state.mirrorFront,
+    interval: state2.lapseInterval,
+    mirror: camera.front && state2.mirrorFront,
     onLimit: () => {
       toast("Time-lapse reached its 2-minute maximum");
       stopSession();
     }
   });
-  await lapse.start();
+  try {
+    await withTimeout(lapse.start(), ENCODER_WAIT_MS, "Video encoder");
+  } catch (e) {
+    lapse.abort();
+    throw e;
+  }
   session = {
     kind: "lapse",
     hud: () => fmtTime(lapse.seconds) + " \u2192 " + fmtTime(lapse.frames / 30),
-    stop: async () => {
-      const out = await lapse.stop();
-      await saveVideoBlob(out.blob, { thumb, duration: out.duration, w: out.w, h: out.h, mode: "lapse" });
+    stop: () => {
+      showInstant(video, video.videoWidth, video.videoHeight);
+      const file = lapse.stop();
+      developVideo("lapse", () => file, { thumb, created });
     }
   };
   setRecordingUi(true);
 }
 async function startPano() {
+  const created = Date.now();
   const prev = $("panoprev");
   const pctx = prev.getContext("2d");
   pctx.clearRect(0, 0, prev.width, prev.height);
@@ -4380,26 +5019,23 @@ async function startPano() {
   showHint("Move slowly and steadily to one side. Tap the shutter to finish.", 4e3);
   session = {
     kind: "pano",
-    stop: async () => {
+    stop: () => {
       const canvas = pano.stop();
       $("panobar").hidden = true;
       $("panoline").style.transform = "";
-      if (camera.canLockWb && !state.wbLock) camera.setWbLock(false);
+      if (camera.canLockWb && !state2.wbLock) camera.setWbLock(false);
       if (!canvas) {
         toast("Move the phone sideways while capturing to make a panorama", 3600);
         return;
       }
-      try {
-        await saveImageCanvas(canvas, "pano");
-      } finally {
-        freeCanvas(canvas);
-      }
+      develop(canvas, "pano", { created });
     }
   };
   setRecordingUi(true);
 }
-$("still").addEventListener("click", async () => {
+$("still").addEventListener("click", () => {
   if (!session || busy) return;
+  if (darkroom.waiting >= MAX_WAITING) return;
   try {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
@@ -4408,18 +5044,17 @@ $("still").addEventListener("click", async () => {
       canvas = makeCanvas(fx.width, fx.height);
       canvas.getContext("2d", { alpha: false }).drawImage(fx, 0, 0);
     } else {
-      canvas = grab(video, vw, vh, { mirror: camera.front && state.mirrorFront });
+      canvas = grab(video, vw, vh, { mirror: camera.front && state2.mirrorFront });
     }
     blink();
-    await saveImageCanvas(canvas, "photo");
-    freeCanvas(canvas);
+    develop(canvas, "photo");
   } catch (e) {
     toast(errText(e));
   }
 });
 function openNative() {
-  const input = state.nativeKind === "video" ? $("pickvideo") : $("pickphoto");
-  input.setAttribute("capture", state.facing === "user" ? "user" : "environment");
+  const input = state2.nativeKind === "video" ? $("pickvideo") : $("pickphoto");
+  input.setAttribute("capture", state2.facing === "user" ? "user" : "environment");
   input.value = "";
   nativeOpen = true;
   input.click();
@@ -4470,7 +5105,7 @@ function videoPoster(url) {
     v.src = url;
   });
 }
-async function importNative(file) {
+function importNative(file) {
   if (!file) return;
   const isImage = /^image\//.test(file.type);
   const isVideo = /^video\//.test(file.type);
@@ -4478,34 +5113,31 @@ async function importNative(file) {
     toast("That file type is not supported");
     return;
   }
-  setBusy("Importing\u2026");
-  const url = URL.createObjectURL(file);
-  try {
-    const blob = file.slice(0, file.size, file.type);
-    if (isImage) {
-      const img = await loadImage(url);
-      const thumb = await makeThumb(img, img.naturalWidth, img.naturalHeight);
-      await add({ type: "image", blob, thumb, created: Date.now(), w: img.naturalWidth, h: img.naturalHeight, mode: "native", size: blob.size });
-    } else {
-      const meta = await videoPoster(url);
-      await add({ type: "video", blob, thumb: meta.thumb, created: Date.now(), w: meta.w, h: meta.h, duration: Math.round(meta.duration), mode: "native", size: blob.size });
+  const created = Date.now();
+  darkroom.run(isImage ? "photo" : "video", async () => {
+    const url = URL.createObjectURL(file);
+    try {
+      const blob = file.slice(0, file.size, file.type);
+      if (isImage) {
+        const img = await withTimeout(loadImage(url), 2e4, "Reading the photo");
+        const thumb = await makeThumb(img, img.naturalWidth, img.naturalHeight);
+        add({ type: "image", blob, thumb, created, w: img.naturalWidth, h: img.naturalHeight, mode: "native", size: blob.size });
+      } else {
+        const meta = await videoPoster(url);
+        add({ type: "video", blob, thumb: meta.thumb, created, w: meta.w, h: meta.h, duration: Math.round(meta.duration), mode: "native", size: blob.size });
+      }
+      toast("Added to the gallery");
+    } finally {
+      URL.revokeObjectURL(url);
     }
-    refreshGalleryButton();
-    toast("Added to the gallery");
-  } catch (e) {
-    log("import", e);
-    toast("Could not import: " + errText(e));
-  } finally {
-    URL.revokeObjectURL(url);
-    setBusy(null);
-  }
+  });
 }
 for (const id of ["pickphoto", "pickvideo"]) {
   const input = $(id);
   input.addEventListener("change", async () => {
     const file = input.files && input.files[0];
     input.value = "";
-    await importNative(file);
+    importNative(file);
     nativeClosed();
   });
   input.addEventListener("cancel", nativeClosed);
@@ -4517,17 +5149,17 @@ async function onShutter() {
     return;
   }
   if (session) {
-    await stopSession();
+    stopSession();
     return;
   }
   if (busy) return;
-  if (state.mode === "native") {
+  if (state2.mode === "native") {
     openNative();
     return;
   }
   if (!camera.live) return;
   closeTray();
-  switch (state.mode) {
+  switch (state2.mode) {
     case "photo":
       return runTimed(() => shootPhoto(false));
     case "portrait":
@@ -4538,12 +5170,13 @@ async function onShutter() {
       break;
   }
   busy = true;
+  document.body.classList.add("arming");
   try {
-    if (state.mode === "video") await startVideo();
-    else if (state.mode === "cinematic") await startCinematic();
-    else if (state.mode === "slomo") await startSloMo();
-    else if (state.mode === "lapse") await startLapse();
-    else if (state.mode === "pano") await startPano();
+    if (state2.mode === "video") await startVideo();
+    else if (state2.mode === "cinematic") await startCinematic();
+    else if (state2.mode === "slomo") await startSloMo();
+    else if (state2.mode === "lapse") await startLapse();
+    else if (state2.mode === "pano") await startPano();
   } catch (e) {
     log("start failed", e);
     toast(errText(e), 4e3);
@@ -4551,6 +5184,7 @@ async function onShutter() {
     setRecordingUi(false);
   } finally {
     busy = false;
+    document.body.classList.remove("arming");
   }
 }
 var shutter = $("shutter");
@@ -4564,7 +5198,7 @@ shutter.addEventListener("pointerdown", (e) => {
   } catch {
   }
   clearTimeout(holdTimer);
-  if (state.mode === "photo" && !busy && !session && !counting && !state.timer) {
+  if (state2.mode === "photo" && !busy && !session && !counting && !state2.timer) {
     holdTimer = setTimeout(() => {
       if (pressed) startBurst();
     }, 400);
@@ -4578,7 +5212,7 @@ shutter.addEventListener("pointerup", () => {
     burstOn = false;
     return;
   }
-  if (state.mode === "native" && !session && !counting) return;
+  if (state2.mode === "native" && !session && !counting) return;
   onShutter();
 });
 shutter.addEventListener("pointercancel", () => {
@@ -4587,15 +5221,15 @@ shutter.addEventListener("pointercancel", () => {
   burstOn = false;
 });
 shutter.addEventListener("click", (e) => {
-  const nativeTap = state.mode === "native" && !session && !counting;
+  const nativeTap = state2.mode === "native" && !session && !counting;
   if (e.detail === 0 || nativeTap) onShutter();
 });
 $("flip").addEventListener("click", async () => {
   if (session || busy || counting) return;
-  state.facing = state.facing === "environment" ? "user" : "environment";
-  state.deviceId = "";
-  state.zoom = 1;
-  state.torch = false;
+  state2.facing = state2.facing === "environment" ? "user" : "environment";
+  state2.deviceId = "";
+  state2.zoom = 1;
+  state2.torch = false;
   persist();
   closeTray();
   await openCamera(true);
@@ -4608,7 +5242,7 @@ $("gal").addEventListener("click", () => {
 $("startbtn").addEventListener("click", () => openCamera(true));
 var levelEl = $("level");
 var level = new Level((roll) => {
-  if (roll == null || !state.level) {
+  if (roll == null || !state2.level) {
     levelEl.hidden = true;
     return;
   }
@@ -4625,21 +5259,21 @@ async function setLevel(on) {
       return false;
     }
   } else level.disable();
-  state.level = on;
+  state2.level = on;
   persist();
   return true;
 }
 function set(key, value) {
-  state[key] = value;
+  state2[key] = value;
   persist();
   switch (key) {
     case "deviceId":
-      state.zoom = 1;
+      state2.zoom = 1;
       openCamera(true);
       break;
     case "videoRes":
     case "videoFps":
-      if (state.mode === "video") openCamera();
+      if (state2.mode === "video") openCamera();
       renderTop();
       break;
     case "grid":
@@ -4664,7 +5298,7 @@ function set(key, value) {
 async function pauseApp() {
   if (counting) counting.cancel();
   burstOn = false;
-  if (session) await stopSession();
+  stopSession();
   stopLoops();
   await camera.stop();
 }
@@ -4672,7 +5306,11 @@ var lifeChain = Promise.resolve();
 function syncLifecycle() {
   lifeChain = lifeChain.then(async () => {
     if (document.hidden) await pauseApp();
-    else if (started && !camera.live && !camera.opening) await openCamera(true);
+    else {
+      retry();
+      checkForUpdate();
+      if (started && !camera.live && !camera.opening) await openCamera(true);
+    }
   }).catch((e) => log("lifecycle", e));
 }
 document.addEventListener("visibilitychange", syncLifecycle);
@@ -4711,7 +5349,7 @@ document.addEventListener(
 window.addEventListener("error", (e) => log("error", e.message || String(e.error)));
 window.addEventListener("unhandledrejection", (e) => log("rejection", e.reason));
 var app2 = {
-  state,
+  state: state2,
   camera,
   set,
   setLevel,
@@ -4719,30 +5357,31 @@ var app2 = {
   videoFpsOptions,
   refreshGalleryButton
 };
-async function init() {
+async function init2() {
   if (window.top !== window.self) {
     document.body.textContent = "This app cannot run inside another page.";
     return;
   }
-  if (!modeAvailable(state.mode)) state.mode = "photo";
+  if (!modeAvailable(state2.mode)) state2.mode = "photo";
   initDialog();
-  initGallery({ onChange: refreshGalleryButton });
+  initGallery({ onChange: refreshGalleryButton, pending: () => darkroom.pending });
   initSettings(app2);
   $("flip").append(icon("flip"));
   renderModes();
   renderTop();
   applyPreview();
   layout();
+  init({ onChange: onStoreChange, onNotice: (message) => toast(message, 7e3) });
   requestPersistence();
-  sweep().catch((e) => log("sweep", e)).then(refreshGalleryButton);
-  if (state.level && Level.supported()) {
+  refreshGalleryButton();
+  if (state2.level && Level.supported()) {
     const arm = async () => {
       if (levelArmed) return;
       levelArmed = true;
       document.removeEventListener("click", arm, true);
       const ok = await level.enable();
       if (!ok) {
-        state.level = false;
+        state2.level = false;
         persist();
       }
     };
@@ -4750,7 +5389,8 @@ async function init() {
   }
   started = true;
   await openCamera(true);
-  showHint(MODE_HINT[state.mode] || "", 3500);
+  showHint(MODE_HINT[state2.mode] || "", 3500);
+  checkForUpdate();
 }
 $("galclose").addEventListener("click", () => {
   startLoops();
@@ -4763,9 +5403,48 @@ $("setclose").addEventListener("click", () => {
   startLoops();
   reviveCamera(300);
 });
-window.__cam = { app: app2, state, camera, store: store_exports, get session() {
-  return session;
-}, get busy() {
-  return busy;
-} };
-init();
+var updateChecked = 0;
+var updateRev = null;
+async function checkForUpdate() {
+  const mine = document.body.dataset.rev;
+  if (!mine || Date.now() - updateChecked < 5 * 60 * 1e3) return;
+  updateChecked = Date.now();
+  try {
+    const res = await fetch("version.json?t=" + Date.now(), { cache: "no-store", credentials: "omit", redirect: "error" });
+    if (!res.ok) return;
+    const info = await res.json();
+    const rev = info && info.rev;
+    if (typeof rev !== "string" || !/^[0-9a-f]{8,40}$/.test(rev) || rev === mine) return;
+    updateRev = rev;
+    $("update").hidden = false;
+    log("update available", rev);
+  } catch {
+  }
+}
+$("update").addEventListener("click", async () => {
+  if (!updateRev || session || busy) return;
+  if (darkroom.pending > 0) await darkroom.idle();
+  const st = status();
+  if (st.inMemory > 0 && st.mode === "memory") {
+    if (!await ask("Captures that are only in memory will be lost on reload. Reload anyway?", "Reload", "Not now", true)) return;
+  } else await withTimeout(settled(), 5e3, "Saving").catch(() => {
+  });
+  location.replace(location.pathname + "?v=" + encodeURIComponent(updateRev));
+});
+window.__cam = {
+  app: app2,
+  state: state2,
+  camera,
+  store: store_exports,
+  darkroom,
+  get session() {
+    return session;
+  },
+  get busy() {
+    return busy;
+  },
+  get jobs() {
+    return darkroom.pending;
+  }
+};
+init2();

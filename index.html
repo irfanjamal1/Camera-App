@@ -16,10 +16,10 @@
 <meta name="robots" content="noindex">
 <title>Camera</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="assets/app-ff9235446e.css">
-<script type="module" src="assets/app-B5IYXRUV.js"></script>
+<link rel="stylesheet" href="assets/app-8a42a7d6b0.css">
+<script type="module" src="assets/app-SJGJJC4M.js"></script>
 </head>
-<body data-build="2.0.0 (2026-12-21 14:58 UTC)">
+<body data-build="2.1.0 (2026-12-21 15:53 UTC)" data-rev="1e31d7352c8c">
 
 <div id="app" class="app">
   <header id="top" class="top" aria-label="Camera controls"></header>
@@ -53,7 +53,7 @@
     <div id="zoom" class="zoom"></div>
     <nav id="modes" class="modes" aria-label="Camera mode"></nav>
     <div id="bar" class="bar">
-      <button id="gal" class="galbtn" aria-label="Open gallery"><span id="galcount"></span></button>
+      <button id="gal" class="galbtn" aria-label="Open gallery"><canvas id="galprev" width="104" height="104" hidden></canvas><span id="galcount"></span></button>
       <div class="shutwrap">
         <button id="shutter" class="shutter" aria-label="Shutter"><i></i></button>
         <button id="still" class="still" hidden aria-label="Take a photo while recording"></button>
@@ -69,6 +69,7 @@
   <button id="startbtn" class="pill big">Enable camera</button>
 </div>
 
+<button id="update" class="update" hidden>Update ready &middot; tap to reload</button>
 <div id="screenflash" class="screenflash" hidden></div>
 <div id="toast" class="toast" hidden role="status"></div>
 
@@ -79,7 +80,7 @@
     <button id="galclear" class="pill danger">Clear all</button>
   </header>
   <div id="galgrid" class="galgrid"></div>
-  <p class="note">Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.</p>
+  <p id="galnote" class="note">Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.</p>
 </section>
 
 <section id="viewer" class="sheet" hidden aria-label="Viewer">

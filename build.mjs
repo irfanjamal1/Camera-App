@@ -48,13 +48,17 @@ fs.writeFileSync(path.join(out, cssName), css);
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+// Identifies this exact build. The running app compares it with version.json to learn about updates.
+const rev = createHash('sha256').update(jsName).update(cssName).digest('hex').slice(0, 12);
 const html = fs
   .readFileSync(path.join(root, 'src/index.html'), 'utf8')
   .replace('%CSS%', 'assets/' + cssName)
   .replace('%JS%', 'assets/' + jsName)
+  .replace('%REV%', rev)
   .replace('%BUILD%', pkg.version + ' (' + stamp + ' UTC)');
 if (/%[A-Z]+%/.test(html)) throw new Error('unreplaced placeholder in index.html');
 fs.writeFileSync(path.join(root, 'index.html'), html);
+fs.writeFileSync(path.join(root, 'version.json'), JSON.stringify({ version: pkg.version, rev }) + '\n');
 
 for (const [file, o] of Object.entries(result.metafile.outputs)) console.log(path.basename(file).padEnd(28), (o.bytes / 1024).toFixed(1) + ' KB');
 console.log('css', cssName, (css.length / 1024).toFixed(1) + ' KB');

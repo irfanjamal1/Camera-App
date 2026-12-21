@@ -138,6 +138,41 @@ export function nextFrame(video, timeoutMs = 400) {
   });
 }
 
+/** Let the browser handle input and paint before carrying on (a macrotask, not a microtask). */
+export const pause = () => new Promise((r) => setTimeout(r, 0));
+
+/** Wait for n animation frames (falls back to a timer when frames are not being produced). */
+export function frames(n = 1) {
+  return new Promise((resolve) => {
+    let left = n;
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    const step = () => (--left <= 0 ? finish() : requestAnimationFrame(step));
+    requestAnimationFrame(step);
+    setTimeout(finish, 60 * n + 60);
+  });
+}
+
+// Timings of the last operations (shown in Settings > Diagnostics, never sent anywhere).
+const PERF = [];
+export function perf(what, parts) {
+  const line =
+    what +
+    ' ' +
+    Object.entries(parts)
+      .map(([k, v]) => k + '=' + (typeof v === 'number' ? Math.round(v) : v))
+      .join(' ');
+  PERF.push(new Date().toISOString().slice(11, 19) + ' ' + line);
+  if (PERF.length > 24) PERF.shift();
+  if (typeof console !== 'undefined') console.debug('[cam] perf', line);
+}
+export const getPerf = () => PERF.slice();
+
 export const isStandalone = () =>
   (typeof navigator !== 'undefined' && navigator.standalone === true) ||
   (typeof matchMedia === 'function' && matchMedia('(display-mode: standalone)').matches);

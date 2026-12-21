@@ -19,10 +19,16 @@ function freeUrls() {
 let items = [];
 let index = -1;
 let onChange = () => {};
+let pending = () => 0; // captures still being developed
 let stageUrl = null;
+let stale = false;
+
+const NOTE_DISK = 'Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.';
+const NOTE_MEMORY = 'Storage is not responding, so these are kept in memory and will be gone when the app closes. Save the ones you want to Photos now.';
 
 export function initGallery(hooks) {
   onChange = hooks.onChange || onChange;
+  pending = hooks.pending || pending;
   $('galclose').addEventListener('click', closeGallery);
   $('galclear').addEventListener('click', clearAll);
   $('viewback').addEventListener('click', () => closeViewer(true));
@@ -43,25 +49,35 @@ function badgeFor(rec) {
   return '';
 }
 
+let renderSeq = 0;
 async function renderGrid() {
+  const seq = ++renderSeq;
+  stale = false;
+  let list;
+  try {
+    list = await store.all();
+  } catch (e) {
+    list = [];
+    log('gallery', e);
+  }
+  if (seq !== renderSeq || $('gallery').hidden) return; // a newer render is on its way, or it was closed
+  items = list;
   freeUrls();
   const grid = $('galgrid');
   grid.textContent = '';
-  try {
-    await store.sweep();
-    items = await store.all();
-  } catch (e) {
-    items = [];
-    grid.append(el('div', { class: 'empty', text: 'Local storage is unavailable: ' + errText(e) }));
-    return;
-  }
+  const developing = pending();
   $('galtitle').textContent = items.length ? 'Gallery (' + items.length + ')' : 'Gallery';
   $('galclear').disabled = !items.length;
-  if (!items.length) {
+  $('galnote').textContent = store.status().mode === 'memory' ? NOTE_MEMORY : NOTE_DISK;
+  if (!items.length && !developing) {
     grid.append(el('div', { class: 'empty', text: 'Nothing captured yet' }));
     return;
   }
   const frag = document.createDocumentFragment();
+  // Captures that were taken but are not developed yet show as placeholders, then fill in.
+  for (let i = 0; i < Math.min(developing, 6); i++) {
+    frag.append(el('div', { class: 'tile developing', 'aria-label': 'Being processed' }, el('i', { class: 'spin small' })));
+  }
   items.forEach((rec, i) => {
     const tile = el('button', { class: 'tile', 'aria-label': (rec.type === 'video' ? 'Video ' : 'Photo ') + (i + 1) });
     const thumb = store.thumbOf(rec);
@@ -80,7 +96,20 @@ async function renderGrid() {
 
 export async function openGallery() {
   $('gallery').hidden = false;
+  store.retry();
   await renderGrid();
+  // Expired captures are cleared afterwards; if any go, the store reports a change and the grid redraws.
+  store.sweep().catch((e) => log('sweep', e));
+}
+
+/** Something was added, developed or removed: keep an open gallery up to date. */
+export function galleryChanged() {
+  if ($('gallery').hidden) return;
+  if (!$('viewer').hidden) {
+    stale = true; // refreshed when the viewer closes
+    return;
+  }
+  renderGrid();
 }
 
 export function closeGallery() {
@@ -142,7 +171,7 @@ function closeViewer(refresh) {
   $('viewer').hidden = true;
   clearStage();
   index = -1;
-  if (refresh && !$('gallery').hidden) renderGrid();
+  if ((refresh || stale) && !$('gallery').hidden) renderGrid();
 }
 
 function step(d) {

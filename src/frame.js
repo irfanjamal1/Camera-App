@@ -1,7 +1,7 @@
 // Frame grabbing, cropping, colour filters, thumbnails and blur helpers.
 // Everything here works on what the preview shows, so saved output matches the viewfinder.
 
-import { makeCanvas, freeCanvas, canvasToBlob, clamp } from './util.js';
+import { makeCanvas, freeCanvas, canvasToBlob, clamp, pause } from './util.js';
 
 /** width / height for an aspect choice, given whether the frame is held portrait. */
 export function aspectValue(aspect, portrait) {
@@ -141,8 +141,11 @@ export function filterMatrix(filter, ev = 0) {
 export const isIdentity = (m) =>
   m.every((v, i) => Math.abs(v - (i === 0 || i === 5 || i === 10 ? 1 : 0)) < 1e-6);
 
-/** Apply a 3x4 colour matrix to a canvas in place (processed in strips to keep memory low). */
-export function applyMatrix(canvas, m) {
+/**
+ * Apply a 3x4 colour matrix to a canvas in place. Processed in strips to keep memory low, and it
+ * yields between strips so the app stays responsive while a 12 MP photo is being developed.
+ */
+export async function applyMatrix(canvas, m) {
   if (isIdentity(m)) return;
   const ctx = canvas.getContext('2d', { alpha: false });
   const W = canvas.width;
@@ -162,6 +165,7 @@ export function applyMatrix(canvas, m) {
       d[i + 2] = c0 * r + c1 * g + c2 * b + c3;
     }
     ctx.putImageData(img, 0, y);
+    if (y + strip < H) await pause();
   }
 }
 

@@ -8,7 +8,11 @@
 //  * getSettings() can lag behind the picture, so layout always reads video.videoWidth/Height instead.
 //  * Capabilities exposed: zoom, torch, whiteBalanceMode. Focus/exposure/ISO are not exposed to web pages.
 
-import { Queue, clamp, log, sleep } from './util.js';
+import { Queue, clamp, log, sleep, withTimeout } from './util.js';
+
+// A camera setting that never answers must not hold up everything queued behind it.
+const APPLY_MS = 3000;
+const apply = (track, constraints) => withTimeout(track.applyConstraints(constraints), APPLY_MS, 'Camera setting');
 
 function waitForVideo(video, ms = 4000) {
   return new Promise((resolve) => {
@@ -177,7 +181,7 @@ export class Camera {
       const video = this.video;
       video.srcObject = stream;
       try {
-        await video.play();
+        await withTimeout(video.play(), 2500, 'Preview start');
       } catch (e) {
         log('video.play', e);
       }
@@ -188,7 +192,7 @@ export class Camera {
       this.zoom = clamp(opts.zoom ?? 1, range.min, range.max);
       if (this.hwZoom && Math.abs(this.zoom - 1) > 0.001) {
         try {
-          await track.applyConstraints({ advanced: [{ zoom: this.zoom }] });
+          await apply(track, { advanced: [{ zoom: this.zoom }] });
         } catch (e) {
           log('initial zoom', e);
           this.zoom = 1;
@@ -255,7 +259,7 @@ export class Camera {
           const track = this.track;
           if (!track || track.readyState !== 'live') return;
           try {
-            await track.applyConstraints({ advanced: [{ zoom: z }] });
+            await apply(track, { advanced: [{ zoom: z }] });
           } catch (e) {
             log('zoom', z, e);
           }
@@ -276,7 +280,7 @@ export class Camera {
       }
       if (this.torchOn === on) return on;
       try {
-        await track.applyConstraints({ advanced: [{ torch: on }] });
+        await apply(track, { advanced: [{ torch: on }] });
         this.torchOn = on;
       } catch (e) {
         log('torch', e);
@@ -291,7 +295,7 @@ export class Camera {
       const track = this.track;
       if (!track || !this.canLockWb) return false;
       try {
-        await track.applyConstraints({ advanced: [{ whiteBalanceMode: on ? 'manual' : 'continuous' }] });
+        await apply(track, { advanced: [{ whiteBalanceMode: on ? 'manual' : 'continuous' }] });
         return true;
       } catch (e) {
         log('whiteBalance', e);
@@ -309,13 +313,13 @@ export class Camera {
       const track = this.track;
       if (!track || track.readyState !== 'live' || !this.req) return false;
       try {
-        await track.applyConstraints({
+        await apply(track, {
           width: { ideal: this.req.width },
           height: { ideal: this.req.height },
           frameRate: { ideal: fps },
         });
-        if (this.hwZoom) await track.applyConstraints({ advanced: [{ zoom: this.zoom }] });
-        if (this.torchOn) await track.applyConstraints({ advanced: [{ torch: true }] });
+        if (this.hwZoom) await apply(track, { advanced: [{ zoom: this.zoom }] });
+        if (this.torchOn) await apply(track, { advanced: [{ torch: true }] });
         return true;
       } catch (e) {
         log('frameRate', fps, e);

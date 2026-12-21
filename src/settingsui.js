@@ -1,6 +1,6 @@
 // Settings sheet.
 
-import { $, el, fmtBytes, getLog, isStandalone } from './util.js';
+import { $, el, fmtBytes, getLog, getPerf, isStandalone } from './util.js';
 import { switchRow, segRow, toast, ask } from './dom.js';
 import * as store from './store.js';
 import { hevcRecordingSupported, recorderAvailable } from './rec.js';
@@ -42,6 +42,7 @@ export async function diagnostics() {
     /* ignore */
   }
   const u = await store.usage();
+  const st = store.status();
   const lines = [
     'build: ' + (document.body.dataset.build || '?'),
     'ua: ' + navigator.userAgent,
@@ -55,6 +56,9 @@ export async function diagnostics() {
     'torch: ' + !!cam.caps.torch + '  wb: ' + (cam.caps.whiteBalanceMode || []).join(','),
     'features: recorder=' + recorderAvailable() + ' hevc=' + hevcRecordingSupported() + ' webcodecs=' + webCodecsAvailable() + ' imageCapture=' + systemStillSupported() + ' wasm=' + segmentationSupported() + ' share=' + (typeof navigator.share === 'function') + ' wakeLock=' + ('wakeLock' in navigator),
     'storage: ' + (u.used != null ? fmtBytes(u.used) + ' of ' + fmtBytes(u.quota) : 'n/a'),
+    'gallery store: ' + st.mode + (st.reason ? ' (' + st.reason + ')' : '') + '  open=' + st.openMs + 'ms  lastWrite=' + st.lastWriteMs + 'ms  writing=' + st.pendingWrites + '  inMemory=' + st.inMemory,
+    '--- timings (ms) ---',
+    ...getPerf(),
     '--- log ---',
     ...getLog().slice(-40),
   ];
@@ -67,6 +71,7 @@ export async function openSettings() {
   const body = $('setbody');
   body.textContent = '';
   $('settings').hidden = false;
+  body.append(el('p', { class: 'version', text: 'Camera ' + (document.body.dataset.build || '') }));
 
   // --- Camera -------------------------------------------------------------------------------
   const devices = await cam.devices();
@@ -156,6 +161,7 @@ export async function openSettings() {
     ...group(
       'Storage and privacy',
       infoRow('In temporary gallery', n + (n === 1 ? ' item' : ' items') + (u.used != null ? ' \u00b7 ' + fmtBytes(u.used) + ' used' : '')),
+      store.status().mode === 'memory' ? infoRow('Kept in', 'Memory only: storage is not responding (' + store.status().reason + ')') : null,
       el('div', { class: 'row' }, el('span', { class: 'lbl' }, 'Auto-delete', el('span', { class: 'sub', text: 'Unsaved captures are removed after 24 hours' })), wipe),
       infoRow('Network', 'Captures never leave this device. The only requests load this app\u2019s own files from this site.')
     )

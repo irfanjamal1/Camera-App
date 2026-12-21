@@ -4,7 +4,7 @@
 // TensorFlow Lite build. Frames never leave the device: the runtime and the model are served from
 // this site and the page's Content-Security-Policy forbids any other network destination.
 
-import { makeCanvas, freeCanvas, clamp, log } from './util.js';
+import { makeCanvas, freeCanvas, clamp, log, pause } from './util.js';
 import { boxBlurRGBA } from './frame.js';
 import checksums from './checksums.js';
 
@@ -264,10 +264,12 @@ export async function portraitStill(canvas, strength) {
   const W = canvas.width;
   const H = canvas.height;
 
-  // 1. Coarse subject mask from the model.
-  const coarse = seg.run(canvas, 0, 0, W, H);
+  // 1. Coarse subject mask from the model. Copied, because the live preview shares the model's
+  //    output buffer and gets to run whenever this function yields.
+  const coarse = Float32Array.from(seg.run(canvas, 0, 0, W, H));
   const coverage = subjectFraction(coarse);
   if (coverage < MIN_SUBJECT) return { coverage, applied: false }; // nobody in frame: leave the photo as it is
+  await pause();
 
   // 2. Refine against the photo at a working resolution.
   const g = fitSize(W, H, 720);
@@ -282,6 +284,7 @@ export async function portraitStill(canvas, strength) {
   const q = guidedFilter(I, p, g.w, g.h, Math.max(4, Math.round(g.w / 60)), 0.0015);
   // Tighten the matte so soft model edges do not leave a see-through fringe.
   for (let i = 0; i < q.length; i++) q[i] = clamp((q[i] - 0.2) / 0.6, 0, 1);
+  await pause();
 
   // 3. Alpha matte as a canvas.
   const mc = makeCanvas(g.w, g.h);
@@ -343,6 +346,7 @@ export async function portraitStill(canvas, strength) {
     }
   }
   bctx.putImageData(bimg, 0, 0);
+  await pause();
 
   // 5. Composite at full resolution: blurred background, sharp subject on top.
   const fg = makeCanvas(W, H);
