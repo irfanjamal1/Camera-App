@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Only this site's own files may load; requests to any other site are blocked. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Camera">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="format-detection" content="telephone=no">
+<meta name="robots" content="noindex">
+<title>Camera</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="%CSS%">
+<script type="module" src="%JS%"></script>
+</head>
+<body data-build="%BUILD%">
+
+<div id="app" class="app">
+  <header id="top" class="top" aria-label="Camera controls"></header>
+
+  <main id="view" class="view">
+    <div id="finder" class="finder">
+      <video id="v" playsinline muted autoplay disablepictureinpicture></video>
+      <canvas id="fx" class="fx" hidden></canvas>
+      <div id="gridlines" class="gridlines" hidden><i></i><i></i><i></i><i></i></div>
+      <div id="level" class="level" hidden><i class="ref"></i><i class="bar"></i></div>
+      <div id="shade" class="shade"></div>
+      <div id="hud" class="hud" hidden><i class="dot"></i><span id="hudtext"></span></div>
+      <div id="info" class="info" hidden></div>
+      <div id="hint" class="hint" hidden></div>
+      <div id="count" class="count" hidden></div>
+      <div id="qr" class="qr" hidden>
+        <span id="qrtext" class="qrtext"></span>
+        <button id="qropen" class="pill small">Open</button>
+        <button id="qrcopy" class="pill small">Copy</button>
+      </div>
+      <div id="panobar" class="panobar" hidden>
+        <canvas id="panoprev" width="600" height="96"></canvas>
+        <div id="panoline" class="panoline"></div>
+      </div>
+      <div id="tray" class="tray" hidden></div>
+      <div id="busy" class="busy" hidden><i class="spin"></i><span id="busytext"></span></div>
+    </div>
+  </main>
+
+  <section id="panel" class="panel">
+    <div id="zoom" class="zoom"></div>
+    <nav id="modes" class="modes" aria-label="Camera mode"></nav>
+    <div id="bar" class="bar">
+      <button id="gal" class="galbtn" aria-label="Open gallery"><span id="galcount"></span></button>
+      <div class="shutwrap">
+        <button id="shutter" class="shutter" aria-label="Shutter"><i></i></button>
+        <button id="still" class="still" hidden aria-label="Take a photo while recording"></button>
+      </div>
+      <button id="flip" class="round" aria-label="Switch between front and back camera"></button>
+    </div>
+  </section>
+</div>
+
+<div id="start" class="start" hidden>
+  <h1>Camera</h1>
+  <p id="startmsg"></p>
+  <button id="startbtn" class="pill big">Enable camera</button>
+</div>
+
+<div id="screenflash" class="screenflash" hidden></div>
+<div id="toast" class="toast" hidden role="status"></div>
+
+<section id="gallery" class="sheet" hidden aria-label="Gallery">
+  <header class="sheethead">
+    <button id="galclose" class="pill">Close</button>
+    <h2 id="galtitle">Gallery</h2>
+    <button id="galclear" class="pill danger">Clear all</button>
+  </header>
+  <div id="galgrid" class="galgrid"></div>
+  <p class="note">Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.</p>
+</section>
+
+<section id="viewer" class="sheet" hidden aria-label="Viewer">
+  <header class="sheethead">
+    <button id="viewback" class="pill">Back</button>
+    <span id="viewinfo" class="viewinfo"></span>
+    <span class="navs"><button id="viewprev" class="pill" aria-label="Newer">&lsaquo;</button><button id="viewnext" class="pill" aria-label="Older">&rsaquo;</button></span>
+  </header>
+  <div id="viewstage" class="viewstage"></div>
+  <footer class="sheetfoot">
+    <button id="viewdel" class="pill danger">Delete</button>
+    <button id="viewsave" class="pill primary">Save to Photos</button>
+  </footer>
+</section>
+
+<section id="settings" class="sheet" hidden aria-label="Settings">
+  <header class="sheethead">
+    <span></span>
+    <h2>Settings</h2>
+    <button id="setclose" class="pill primary">Done</button>
+  </header>
+  <div id="setbody" class="setbody"></div>
+</section>
+
+<div id="dialog" class="dialog" hidden role="dialog" aria-modal="true">
+  <div class="dialogbox">
+    <p id="dialogmsg"></p>
+    <div class="dialogbtns">
+      <button id="dialogno" class="pill">Cancel</button>
+      <button id="dialogyes" class="pill primary">OK</button>
+    </div>
+  </div>
+</div>
+
+<input id="pickphoto" type="file" accept="image/*" capture="environment" hidden>
+<input id="pickvideo" type="file" accept="video/*" capture="environment" hidden>
+
+<noscript>This camera needs JavaScript.</noscript>
+</body>
+</html>
