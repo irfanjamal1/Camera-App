@@ -48,8 +48,21 @@ fs.writeFileSync(path.join(out, cssName), css);
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-// Identifies this exact build. The running app compares it with version.json to learn about updates.
-const rev = createHash('sha256').update(jsName).update(cssName).digest('hex').slice(0, 12);
+// Files the service worker keeps for offline use.
+const core = ['index.html', 'assets/' + cssName, ...Object.keys(result.metafile.outputs).map((f) => 'assets/' + path.basename(f))].sort();
+const extra = { model: 'vendor/models/selfie_segmentation.tflite', simd: 'vendor/tflite/tflite-simd.wasm', plain: 'vendor/tflite/tflite.wasm' };
+const swSource = fs.readFileSync(path.join(root, 'src/sw.js'), 'utf8');
+const htmlSource = fs.readFileSync(path.join(root, 'src/index.html'), 'utf8');
+
+// Identifies this exact build (every shipped file feeds into it). The running app compares it with
+// version.json to learn about updates, and the service worker names its cache after it.
+const rev = createHash('sha256')
+  .update(core.join('|'))
+  .update(Object.values(vendorHashes).join('|'))
+  .update(swSource)
+  .update(htmlSource)
+  .digest('hex')
+  .slice(0, 12);
 const html = fs
   .readFileSync(path.join(root, 'src/index.html'), 'utf8')
   .replace('%CSS%', 'assets/' + cssName)
@@ -59,6 +72,9 @@ const html = fs
 if (/%[A-Z]+%/.test(html)) throw new Error('unreplaced placeholder in index.html');
 fs.writeFileSync(path.join(root, 'index.html'), html);
 fs.writeFileSync(path.join(root, 'version.json'), JSON.stringify({ version: pkg.version, rev }) + '\n');
+const sw = swSource.replace("'%REV%'", JSON.stringify(rev)).replace("'%CORE%'", JSON.stringify(core)).replace("'%EXTRA%'", JSON.stringify(extra));
+if (/'%[A-Z]+%'/.test(sw)) throw new Error('unreplaced placeholder in sw.js');
+fs.writeFileSync(path.join(root, 'sw.js'), sw);
 
 for (const [file, o] of Object.entries(result.metafile.outputs)) console.log(path.basename(file).padEnd(28), (o.bytes / 1024).toFixed(1) + ' KB');
 console.log('css', cssName, (css.length / 1024).toFixed(1) + ' KB');

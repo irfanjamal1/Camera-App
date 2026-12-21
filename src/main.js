@@ -1929,6 +1929,7 @@ const app = {
   videoResOptions,
   videoFpsOptions,
   refreshGalleryButton,
+  offlineStatus: () => offlineStatus(),
 };
 
 async function init() {
@@ -1969,7 +1970,7 @@ async function init() {
   started = true;
   await openCamera(true);
   showHint(MODE_HINT[state.mode] || '', 3500);
-  checkForUpdate();
+  registerOffline().then(() => checkForUpdate());
 }
 
 // Close sheets when the gallery/settings close buttons are used: restart the loops they paused.
@@ -1986,15 +1987,67 @@ $('setclose').addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// Updates. GitHub Pages lets a phone keep an old copy of the page for a while, so the app asks the
-// site which build is current (a tiny same-origin request) and offers a reload when it is behind.
+// Offline use and updates.
+//
+// A service worker keeps a copy of the app's own files on the phone, so the app starts with no
+// connection (and starts instantly with one). The price of starting from a stored copy is that a new
+// build is not picked up by a plain reload, so the app asks the site which build is current (a tiny
+// same-origin request) and, when it is behind, offers to switch: the new build is downloaded in full
+// first, and only then swapped in.
 
+let swReg = null;
 let updateChecked = 0;
 let updateRev = null;
 
-async function checkForUpdate() {
+async function registerOffline() {
+  if (!('serviceWorker' in navigator)) {
+    log('offline: service workers are not available here');
+    return;
+  }
+  try {
+    swReg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+    const first = !navigator.serviceWorker.controller;
+    await navigator.serviceWorker.ready;
+    // "Ready" can arrive a moment before the worker has actually taken charge of this page.
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 4000);
+        navigator.serviceWorker.addEventListener(
+          'controllerchange',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+    }
+    const st = await offlineStatus();
+    log('offline', st);
+    if (first && st && st.core) toast('Ready to work offline', 2600);
+  } catch (e) {
+    log('offline: not enabled', e);
+  }
+}
+
+/** What the service worker has stored: { rev, core, extra, extraTotal }, or null without one. */
+function offlineStatus() {
+  const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+  if (!sw) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => resolve(null), 1500);
+    channel.port1.onmessage = (e) => {
+      clearTimeout(timer);
+      resolve(e.data && typeof e.data === 'object' ? e.data : null);
+    };
+    sw.postMessage({ type: 'status' }, [channel.port2]);
+  });
+}
+
+async function checkForUpdate(force = false) {
   const mine = document.body.dataset.rev;
-  if (!mine || Date.now() - updateChecked < 5 * 60 * 1000) return;
+  if (!mine || (!force && Date.now() - updateChecked < 5 * 60 * 1000)) return;
   updateChecked = Date.now();
   try {
     const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store', credentials: 'omit', redirect: 'error' });
@@ -2005,19 +2058,85 @@ async function checkForUpdate() {
     updateRev = rev;
     $('update').hidden = false;
     log('update available', rev);
+    if (swReg) swReg.update().catch(() => {}); // start downloading it now, in the background
   } catch {
     /* offline or not published yet: nothing to do */
   }
 }
 
+/** Resolves with the downloaded-and-waiting new worker, or null. */
+function waitingWorker(reg, ms) {
+  return new Promise((resolve) => {
+    if (reg.waiting) return resolve(reg.waiting);
+    let done = false;
+    const finish = (w) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reg.removeEventListener('updatefound', watch);
+      resolve(w);
+    };
+    const timer = setTimeout(() => finish(reg.waiting || null), ms);
+    const watch = () => {
+      const w = reg.installing;
+      if (!w) return finish(reg.waiting || null);
+      w.addEventListener('statechange', () => {
+        if (w.state === 'installed') finish(reg.waiting || w);
+        else if (w.state === 'redundant') finish(null);
+      });
+    };
+    reg.addEventListener('updatefound', watch);
+    if (reg.installing) watch();
+  });
+}
+
+/** Switch to the new build through the service worker. False when that route is not available. */
+async function swapBuild() {
+  const reg = swReg || (navigator.serviceWorker && (await navigator.serviceWorker.getRegistration()));
+  if (!reg || !navigator.serviceWorker.controller) return false;
+  try {
+    await withTimeout(reg.update(), 8000, 'Update check');
+  } catch (e) {
+    log('update check', e);
+  }
+  const next = await waitingWorker(reg, 20000);
+  if (!next) return false;
+  const swapped = new Promise((resolve) => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+  next.postMessage({ type: 'activate' });
+  try {
+    await withTimeout(swapped, 8000, 'Switching');
+  } catch (e) {
+    log('update switch', e);
+    return false;
+  }
+  return true;
+}
+
 $('update').addEventListener('click', async () => {
-  if (!updateRev || session || busy) return;
+  const btn = $('update');
+  if (!updateRev || session || busy || btn.disabled) return;
+  if (navigator.onLine === false) {
+    toast('You are offline. The update installs when you are back online.', 3500);
+    return;
+  }
   if (darkroom.pending > 0) await darkroom.idle();
   const st = store.status();
   if (st.inMemory > 0 && st.mode === 'memory') {
     if (!(await ask('Captures that are only in memory will be lost on reload. Reload anyway?', 'Reload', 'Not now', true))) return;
   } else await withTimeout(store.settled(), 5000, 'Saving').catch(() => {});
-  // A new address, so no cached copy of the page can be served.
+  btn.disabled = true;
+  btn.textContent = 'Updating\u2026';
+  if (await swapBuild()) {
+    location.replace(location.pathname); // the new worker now serves the new build
+    return;
+  }
+  // No worker in charge (or it would not switch): take it out of the way and load from the site.
+  try {
+    const reg = navigator.serviceWorker && (await navigator.serviceWorker.getRegistration());
+    if (reg) await reg.unregister();
+  } catch (e) {
+    log('unregister', e);
+  }
   location.replace(location.pathname + '?v=' + encodeURIComponent(updateRev));
 });
 
@@ -2037,6 +2156,7 @@ window.__cam = {
   get jobs() {
     return darkroom.pending;
   },
+  checkForUpdate: () => checkForUpdate(true),
 };
 
 init();

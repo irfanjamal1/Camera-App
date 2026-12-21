@@ -43,6 +43,7 @@ export async function diagnostics() {
   }
   const u = await store.usage();
   const st = store.status();
+  const off = await app.offlineStatus();
   const lines = [
     'build: ' + (document.body.dataset.build || '?'),
     'ua: ' + navigator.userAgent,
@@ -56,6 +57,7 @@ export async function diagnostics() {
     'torch: ' + !!cam.caps.torch + '  wb: ' + (cam.caps.whiteBalanceMode || []).join(','),
     'features: recorder=' + recorderAvailable() + ' hevc=' + hevcRecordingSupported() + ' webcodecs=' + webCodecsAvailable() + ' imageCapture=' + systemStillSupported() + ' wasm=' + segmentationSupported() + ' share=' + (typeof navigator.share === 'function') + ' wakeLock=' + ('wakeLock' in navigator),
     'storage: ' + (u.used != null ? fmtBytes(u.used) + ' of ' + fmtBytes(u.quota) : 'n/a'),
+    'offline: ' + (off ? 'rev=' + off.rev + ' core=' + off.core + ' extra=' + off.extra + '/' + off.extraTotal : 'no service worker in control'),
     'gallery store: ' + st.mode + (st.reason ? ' (' + st.reason + ')' : '') + '  open=' + st.openMs + 'ms  lastWrite=' + st.lastWriteMs + 'ms  writing=' + st.pendingWrites + '  inMemory=' + st.inMemory,
     '--- timings (ms) ---',
     ...getPerf(),
@@ -149,6 +151,10 @@ export async function openSettings() {
   } catch {
     /* ignore */
   }
+  const off = await app.offlineStatus();
+  let offText = 'Not set up yet. Open the app once with a connection.';
+  if (!('serviceWorker' in navigator)) offText = 'Not available in this browser';
+  else if (off && off.core) offText = off.extra >= off.extraTotal ? 'Ready. The whole app is stored on this device.' : 'Ready, except Portrait and Cinematic (their engine is still downloading).';
   const wipe = el('button', { class: 'pill danger small', text: 'Delete all' });
   wipe.addEventListener('click', async () => {
     if (!(await ask('Delete all captures in the temporary gallery?', 'Delete all', 'Cancel', true))) return;
@@ -163,6 +169,7 @@ export async function openSettings() {
       infoRow('In temporary gallery', n + (n === 1 ? ' item' : ' items') + (u.used != null ? ' \u00b7 ' + fmtBytes(u.used) + ' used' : '')),
       store.status().mode === 'memory' ? infoRow('Kept in', 'Memory only: storage is not responding (' + store.status().reason + ')') : null,
       el('div', { class: 'row' }, el('span', { class: 'lbl' }, 'Auto-delete', el('span', { class: 'sub', text: 'Unsaved captures are removed after 24 hours' })), wipe),
+      infoRow('Works offline', offText),
       infoRow('Network', 'Captures never leave this device. The only requests load this app\u2019s own files from this site.')
     )
   );

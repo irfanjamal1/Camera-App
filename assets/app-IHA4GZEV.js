@@ -3561,6 +3561,7 @@ async function diagnostics() {
   }
   const u = await usage();
   const st = status();
+  const off = await app.offlineStatus();
   const lines = [
     "build: " + (document.body.dataset.build || "?"),
     "ua: " + navigator.userAgent,
@@ -3574,6 +3575,7 @@ async function diagnostics() {
     "torch: " + !!cam.caps.torch + "  wb: " + (cam.caps.whiteBalanceMode || []).join(","),
     "features: recorder=" + recorderAvailable() + " hevc=" + hevcRecordingSupported() + " webcodecs=" + webCodecsAvailable() + " imageCapture=" + systemStillSupported() + " wasm=" + segmentationSupported() + " share=" + (typeof navigator.share === "function") + " wakeLock=" + ("wakeLock" in navigator),
     "storage: " + (u.used != null ? fmtBytes(u.used) + " of " + fmtBytes(u.quota) : "n/a"),
+    "offline: " + (off ? "rev=" + off.rev + " core=" + off.core + " extra=" + off.extra + "/" + off.extraTotal : "no service worker in control"),
     "gallery store: " + st.mode + (st.reason ? " (" + st.reason + ")" : "") + "  open=" + st.openMs + "ms  lastWrite=" + st.lastWriteMs + "ms  writing=" + st.pendingWrites + "  inMemory=" + st.inMemory,
     "--- timings (ms) ---",
     ...getPerf(),
@@ -3648,6 +3650,10 @@ async function openSettings() {
     n = await count();
   } catch {
   }
+  const off = await app.offlineStatus();
+  let offText = "Not set up yet. Open the app once with a connection.";
+  if (!("serviceWorker" in navigator)) offText = "Not available in this browser";
+  else if (off && off.core) offText = off.extra >= off.extraTotal ? "Ready. The whole app is stored on this device." : "Ready, except Portrait and Cinematic (their engine is still downloading).";
   const wipe = el("button", { class: "pill danger small", text: "Delete all" });
   wipe.addEventListener("click", async () => {
     if (!await ask("Delete all captures in the temporary gallery?", "Delete all", "Cancel", true)) return;
@@ -3663,6 +3669,7 @@ async function openSettings() {
       infoRow("In temporary gallery", n + (n === 1 ? " item" : " items") + (u.used != null ? " \xB7 " + fmtBytes(u.used) + " used" : "")),
       status().mode === "memory" ? infoRow("Kept in", "Memory only: storage is not responding (" + status().reason + ")") : null,
       el("div", { class: "row" }, el("span", { class: "lbl" }, "Auto-delete", el("span", { class: "sub", text: "Unsaved captures are removed after 24 hours" })), wipe),
+      infoRow("Works offline", offText),
       infoRow("Network", "Captures never leave this device. The only requests load this app\u2019s own files from this site.")
     )
   );
@@ -5355,7 +5362,8 @@ var app2 = {
   setLevel,
   videoResOptions,
   videoFpsOptions,
-  refreshGalleryButton
+  refreshGalleryButton,
+  offlineStatus: () => offlineStatus()
 };
 async function init2() {
   if (window.top !== window.self) {
@@ -5390,7 +5398,7 @@ async function init2() {
   started = true;
   await openCamera(true);
   showHint(MODE_HINT[state2.mode] || "", 3500);
-  checkForUpdate();
+  registerOffline().then(() => checkForUpdate());
 }
 $("galclose").addEventListener("click", () => {
   startLoops();
@@ -5403,11 +5411,54 @@ $("setclose").addEventListener("click", () => {
   startLoops();
   reviveCamera(300);
 });
+var swReg = null;
 var updateChecked = 0;
 var updateRev = null;
-async function checkForUpdate() {
+async function registerOffline() {
+  if (!("serviceWorker" in navigator)) {
+    log("offline: service workers are not available here");
+    return;
+  }
+  try {
+    swReg = await navigator.serviceWorker.register("sw.js", { updateViaCache: "none" });
+    const first = !navigator.serviceWorker.controller;
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 4e3);
+        navigator.serviceWorker.addEventListener(
+          "controllerchange",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+    }
+    const st = await offlineStatus();
+    log("offline", st);
+    if (first && st && st.core) toast("Ready to work offline", 2600);
+  } catch (e) {
+    log("offline: not enabled", e);
+  }
+}
+function offlineStatus() {
+  const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+  if (!sw) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => resolve(null), 1500);
+    channel.port1.onmessage = (e) => {
+      clearTimeout(timer);
+      resolve(e.data && typeof e.data === "object" ? e.data : null);
+    };
+    sw.postMessage({ type: "status" }, [channel.port2]);
+  });
+}
+async function checkForUpdate(force = false) {
   const mine = document.body.dataset.rev;
-  if (!mine || Date.now() - updateChecked < 5 * 60 * 1e3) return;
+  if (!mine || !force && Date.now() - updateChecked < 5 * 60 * 1e3) return;
   updateChecked = Date.now();
   try {
     const res = await fetch("version.json?t=" + Date.now(), { cache: "no-store", credentials: "omit", redirect: "error" });
@@ -5418,17 +5469,80 @@ async function checkForUpdate() {
     updateRev = rev;
     $("update").hidden = false;
     log("update available", rev);
+    if (swReg) swReg.update().catch(() => {
+    });
   } catch {
   }
 }
+function waitingWorker(reg, ms) {
+  return new Promise((resolve) => {
+    if (reg.waiting) return resolve(reg.waiting);
+    let done = false;
+    const finish2 = (w) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reg.removeEventListener("updatefound", watch);
+      resolve(w);
+    };
+    const timer = setTimeout(() => finish2(reg.waiting || null), ms);
+    const watch = () => {
+      const w = reg.installing;
+      if (!w) return finish2(reg.waiting || null);
+      w.addEventListener("statechange", () => {
+        if (w.state === "installed") finish2(reg.waiting || w);
+        else if (w.state === "redundant") finish2(null);
+      });
+    };
+    reg.addEventListener("updatefound", watch);
+    if (reg.installing) watch();
+  });
+}
+async function swapBuild() {
+  const reg = swReg || navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
+  if (!reg || !navigator.serviceWorker.controller) return false;
+  try {
+    await withTimeout(reg.update(), 8e3, "Update check");
+  } catch (e) {
+    log("update check", e);
+  }
+  const next = await waitingWorker(reg, 2e4);
+  if (!next) return false;
+  const swapped = new Promise((resolve) => navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true }));
+  next.postMessage({ type: "activate" });
+  try {
+    await withTimeout(swapped, 8e3, "Switching");
+  } catch (e) {
+    log("update switch", e);
+    return false;
+  }
+  return true;
+}
 $("update").addEventListener("click", async () => {
-  if (!updateRev || session || busy) return;
+  const btn = $("update");
+  if (!updateRev || session || busy || btn.disabled) return;
+  if (navigator.onLine === false) {
+    toast("You are offline. The update installs when you are back online.", 3500);
+    return;
+  }
   if (darkroom.pending > 0) await darkroom.idle();
   const st = status();
   if (st.inMemory > 0 && st.mode === "memory") {
     if (!await ask("Captures that are only in memory will be lost on reload. Reload anyway?", "Reload", "Not now", true)) return;
   } else await withTimeout(settled(), 5e3, "Saving").catch(() => {
   });
+  btn.disabled = true;
+  btn.textContent = "Updating\u2026";
+  if (await swapBuild()) {
+    location.replace(location.pathname);
+    return;
+  }
+  try {
+    const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
+    if (reg) await reg.unregister();
+  } catch (e) {
+    log("unregister", e);
+  }
   location.replace(location.pathname + "?v=" + encodeURIComponent(updateRev));
 });
 window.__cam = {
@@ -5445,6 +5559,7 @@ window.__cam = {
   },
   get jobs() {
     return darkroom.pending;
-  }
+  },
+  checkForUpdate: () => checkForUpdate(true)
 };
 init2();
