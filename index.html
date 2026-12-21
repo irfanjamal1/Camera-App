@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Camera">
+<meta name="theme-color" content="#000000">
+<title>Camera</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+  video.mirror { transform: scaleX(-1); }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; justify-content: center; gap: 16px;
+         padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
+  button { border: 0; border-radius: 999px; padding: 14px 22px; font-size: 17px; font-weight: 600;
+           background: rgba(255,255,255,.18); color: #fff; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+  button:active { background: rgba(255,255,255,.35); }
+  #start { position: fixed; inset: 0; display: grid; place-items: center; background: #000; }
+  #start button { background: #fff; color: #000; padding: 18px 32px; font-size: 20px; }
+  #msg { position: fixed; top: calc(16px + env(safe-area-inset-top)); left: 16px; right: 16px; text-align: center;
+         font-size: 15px; color: #ffb3b3; display: none; }
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<div id="msg"></div>
+<div id="bar">
+  <button id="flip" hidden>Flip</button>
+</div>
+<div id="start"><button id="go">Start camera</button></div>
+
+<script>
+  const v = document.getElementById('v');
+  const msg = document.getElementById('msg');
+  const flip = document.getElementById('flip');
+  const start = document.getElementById('start');
+  let facing = 'environment';
+  let stream = null;
+
+  function stop() {
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  }
+
+  async function open(mode) {
+    stop();
+    msg.style.display = 'none';
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: mode }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false
+      });
+    } catch (e) {
+      msg.textContent = e.name === 'NotAllowedError'
+        ? 'Camera access denied. Allow it in Settings > Safari > Camera (or for this web app).'
+        : 'Camera error: ' + e.message;
+      msg.style.display = 'block';
+      return;
+    }
+    facing = mode;
+    v.srcObject = stream;
+    const t = stream.getVideoTracks()[0];
+    const real = t.getSettings().facingMode || mode;
+    v.classList.toggle('mirror', real === 'user');
+    flip.hidden = false;
+    start.style.display = 'none';
+  }
+
+  document.getElementById('go').onclick = () => open('environment');
+  flip.onclick = () => open(facing === 'environment' ? 'user' : 'environment');
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stop();
+    else if (start.style.display === 'none') open(facing);
+  });
+</script>
+</body>
+</html>
