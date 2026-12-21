@@ -10,71 +10,332 @@
 <meta name="theme-color" content="#000000">
 <title>Camera</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
-  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
-  video.mirror { transform: scaleX(-1); }
-  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; justify-content: center; gap: 16px;
-         padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
-  button { border: 0; border-radius: 999px; padding: 14px 22px; font-size: 17px; font-weight: 600;
-           background: rgba(255,255,255,.18); color: #fff; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
-  button:active { background: rgba(255,255,255,.35); }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
+  video#v { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+  video#v.mirror { transform: scaleX(-1); }
+  .top { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 16px; right: 16px; display: flex; justify-content: space-between; align-items: center; }
+  .pill { border: 0; border-radius: 999px; padding: 10px 16px; font-size: 15px; font-weight: 600; color: #fff;
+          background: rgba(255,255,255,.18); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+  .pill:active { background: rgba(255,255,255,.35); }
+  #rec { display: none; color: #fff; background: #e0342c; font-variant-numeric: tabular-nums; }
+  #rec.on { display: inline-block; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-around; align-items: center;
+         padding: 16px 24px calc(20px + env(safe-area-inset-bottom)); }
+  .round { width: 52px; height: 52px; border-radius: 50%; border: 0; background: rgba(255,255,255,.18); color: #fff; font-size: 15px; font-weight: 600;
+           backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); display: grid; place-items: center; overflow: hidden; }
+  .round:active { background: rgba(255,255,255,.35); }
+  #shutter { width: 74px; height: 74px; background: #fff; border: 4px solid rgba(255,255,255,.35); background-clip: padding-box; }
+  #shutter:active { background: #ddd; }
+  #shutter.video { background: #e0342c; }
+  #shutter.video.on { border-radius: 14px; width: 60px; height: 60px; margin: 7px; }
+  #gal img, #gal video { width: 100%; height: 100%; object-fit: cover; }
+  #gal:empty::after { content: "0"; }
+  #badge { position: absolute; }
+  .mode { position: fixed; bottom: calc(112px + env(safe-area-inset-bottom)); left: 0; right: 0; display: flex; justify-content: center; gap: 20px; font-size: 14px; font-weight: 600; letter-spacing: .5px; }
+  .mode span { opacity: .5; padding: 6px 10px; }
+  .mode span.on { opacity: 1; color: #ffd60a; }
+  #msg { position: fixed; top: calc(60px + env(safe-area-inset-top)); left: 16px; right: 16px; text-align: center; font-size: 15px; color: #ffb3b3; display: none; }
   #start { position: fixed; inset: 0; display: grid; place-items: center; background: #000; }
-  #start button { background: #fff; color: #000; padding: 18px 32px; font-size: 20px; }
-  #msg { position: fixed; top: calc(16px + env(safe-area-inset-top)); left: 16px; right: 16px; text-align: center;
-         font-size: 15px; color: #ffb3b3; display: none; }
+  #start button { background: #fff; color: #000; border: 0; border-radius: 999px; padding: 18px 32px; font-size: 20px; font-weight: 600; }
+  #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
+  #flash.go { animation: fl .25s; }
+  @keyframes fl { from { opacity: .9 } to { opacity: 0 } }
+
+  /* gallery */
+  #gallery { position: fixed; inset: 0; background: #000; display: none; flex-direction: column; }
+  #gallery.open { display: flex; }
+  #gallery header { display: flex; justify-content: space-between; align-items: center; padding: calc(12px + env(safe-area-inset-top)) 16px 12px; }
+  #gallery h1 { font-size: 17px; margin: 0; }
+  #grid { flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 0 0 env(safe-area-inset-bottom); align-content: start; }
+  #grid .t { position: relative; aspect-ratio: 1; background: #222; }
+  #grid .t img, #grid .t video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #grid .t .d { position: absolute; left: 6px; bottom: 6px; font-size: 12px; font-weight: 600; text-shadow: 0 1px 3px #000; }
+  #grid .t .d::before { content: "▶ "; }
+  #empty { position: absolute; inset: 0; display: grid; place-items: center; color: #888; font-size: 16px; text-align: center; padding: 24px; }
+  .note { color: #888; font-size: 12px; text-align: center; padding: 10px 24px calc(12px + env(safe-area-inset-bottom)); }
+
+  /* viewer */
+  #viewer { position: fixed; inset: 0; background: #000; display: none; flex-direction: column; }
+  #viewer.open { display: flex; }
+  #stage { flex: 1; display: grid; place-items: center; min-height: 0; }
+  #stage img, #stage video { max-width: 100%; max-height: 100%; }
+  #viewer footer { display: flex; justify-content: space-around; padding: 12px 16px calc(20px + env(safe-area-inset-bottom)); }
+  #viewer .pill.save { background: #0a84ff; }
+  #viewer .pill.del { background: rgba(224,52,44,.85); }
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
 <video id="v" autoplay playsinline muted></video>
+<div id="flash"></div>
 <div id="msg"></div>
-<div id="bar">
-  <button id="flip" hidden>Flip</button>
+
+<div class="top">
+  <button class="pill" id="galBtn">Gallery <span id="count">0</span></button>
+  <span class="pill" id="rec">● 0:00</span>
 </div>
+
+<div class="mode">
+  <span id="mPhoto" class="on">PHOTO</span>
+  <span id="mVideo">VIDEO</span>
+</div>
+
+<div id="bar">
+  <button class="round" id="gal" aria-label="Open gallery"></button>
+  <button class="round" id="shutter" aria-label="Capture"></button>
+  <button class="round" id="flip">Flip</button>
+</div>
+
 <div id="start"><button id="go">Start camera</button></div>
 
+<section id="gallery">
+  <header>
+    <button class="pill" id="galClose">Close</button>
+    <h1>Gallery</h1>
+    <button class="pill" id="clearAll">Clear all</button>
+  </header>
+  <div id="grid"></div>
+  <div class="note">Stored only on this device, inside this app. Items are kept until you Save to Photos or Delete, and are removed automatically after 24 hours.</div>
+</section>
+
+<section id="viewer">
+  <header class="top" style="position:static;padding:calc(12px + env(safe-area-inset-top)) 16px 12px">
+    <button class="pill" id="vBack">Back</button>
+    <span id="vInfo" style="font-size:14px;color:#aaa"></span>
+  </header>
+  <div id="stage"></div>
+  <footer>
+    <button class="pill del" id="vDel">Delete</button>
+    <button class="pill save" id="vSave">Save to Photos</button>
+  </footer>
+</section>
+
 <script>
+  // ---------- camera ----------
   const v = document.getElementById('v');
   const msg = document.getElementById('msg');
-  const flip = document.getElementById('flip');
   const start = document.getElementById('start');
-  let facing = 'environment';
-  let stream = null;
+  const shutter = document.getElementById('shutter');
+  const recPill = document.getElementById('rec');
+  let facing = 'environment', stream = null, mode = 'photo';
+  let recorder = null, chunks = [], recStart = 0, recTimer = null, audioStream = null;
 
-  function stop() {
+  const say = t => { msg.textContent = t; msg.style.display = 'block'; setTimeout(() => msg.style.display = 'none', 4000); };
+
+  function stopStream() {
+    if (recorder && recorder.state !== 'inactive') stopRecording();
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   }
 
-  async function open(mode) {
-    stop();
-    msg.style.display = 'none';
+  async function open(which) {
+    stopStream();
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: mode }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-        audio: false
+        video: { facingMode: { ideal: which }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false
       });
     } catch (e) {
-      msg.textContent = e.name === 'NotAllowedError'
-        ? 'Camera access denied. Allow it in Settings > Safari > Camera (or for this web app).'
-        : 'Camera error: ' + e.message;
-      msg.style.display = 'block';
+      say(e.name === 'NotAllowedError' ? 'Camera access denied. Allow it in Settings for this app.' : 'Camera error: ' + e.message);
       return;
     }
-    facing = mode;
+    facing = which;
     v.srcObject = stream;
-    const t = stream.getVideoTracks()[0];
-    const real = t.getSettings().facingMode || mode;
+    const real = stream.getVideoTracks()[0].getSettings().facingMode || which;
     v.classList.toggle('mirror', real === 'user');
-    flip.hidden = false;
     start.style.display = 'none';
   }
 
   document.getElementById('go').onclick = () => open('environment');
-  flip.onclick = () => open(facing === 'environment' ? 'user' : 'environment');
-
+  document.getElementById('flip').onclick = () => { if (!recorder) open(facing === 'environment' ? 'user' : 'environment'); };
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) stop();
+    if (document.hidden) stopStream();
     else if (start.style.display === 'none') open(facing);
   });
+
+  function setMode(m) {
+    if (recorder) return;
+    mode = m;
+    document.getElementById('mPhoto').classList.toggle('on', m === 'photo');
+    document.getElementById('mVideo').classList.toggle('on', m === 'video');
+    shutter.classList.toggle('video', m === 'video');
+  }
+  document.getElementById('mPhoto').onclick = () => setMode('photo');
+  document.getElementById('mVideo').onclick = () => setMode('video');
+
+  // ---------- capture ----------
+  function frame(quality = 0.92, maxW = 1920) {
+    const w = v.videoWidth, h = v.videoHeight;
+    if (!w) return Promise.resolve(null);
+    const s = Math.min(1, maxW / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.round(w * s); c.height = Math.round(h * s);
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    return new Promise(r => c.toBlob(r, 'image/jpeg', quality));
+  }
+
+  async function takePhoto() {
+    const blob = await frame();
+    if (!blob) return say('Camera not ready');
+    document.getElementById('flash').classList.remove('go'); void document.getElementById('flash').offsetWidth;
+    document.getElementById('flash').classList.add('go');
+    await put({ type: 'image', blob, poster: null, created: Date.now(), duration: 0 });
+    refreshCount();
+  }
+
+  function pickMime() {
+    for (const m of ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'])
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
+    return '';
+  }
+
+  async function startRecording() {
+    if (!window.MediaRecorder) return say('Video recording not supported on this browser');
+    try { audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false }); }
+    catch { audioStream = null; say('Recording without sound (mic denied)'); }
+    const tracks = [...stream.getVideoTracks(), ...(audioStream ? audioStream.getAudioTracks() : [])];
+    const mixed = new MediaStream(tracks);
+    const mimeType = pickMime();
+    chunks = [];
+    const poster = await frame(0.7, 640);
+    try { recorder = new MediaRecorder(mixed, mimeType ? { mimeType } : undefined); }
+    catch (e) { return say('Cannot record: ' + e.message); }
+    recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onstop = async () => {
+      const type = recorder.mimeType || mimeType || 'video/mp4';
+      const blob = new Blob(chunks, { type: type.split(';')[0] });
+      const duration = Math.round((Date.now() - recStart) / 1000);
+      recorder = null; chunks = [];
+      if (audioStream) { audioStream.getTracks().forEach(t => t.stop()); audioStream = null; }
+      shutter.classList.remove('on'); recPill.classList.remove('on'); clearInterval(recTimer);
+      if (blob.size > 0) { await put({ type: 'video', blob, poster, created: Date.now(), duration }); refreshCount(); }
+    };
+    recorder.start(1000);
+    recStart = Date.now();
+    shutter.classList.add('on'); recPill.classList.add('on');
+    recTimer = setInterval(() => {
+      const s = Math.floor((Date.now() - recStart) / 1000);
+      recPill.textContent = '● ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }, 500);
+    recPill.textContent = '● 0:00';
+  }
+  function stopRecording() { if (recorder && recorder.state !== 'inactive') recorder.stop(); }
+
+  shutter.onclick = () => {
+    if (!stream) return;
+    if (mode === 'photo') takePhoto();
+    else if (recorder) stopRecording();
+    else startRecording();
+  };
+
+  // ---------- local store (IndexedDB, this device only) ----------
+  const TTL = 24 * 60 * 60 * 1000;
+  let dbp = null;
+  function db() {
+    if (dbp) return dbp;
+    dbp = new Promise((res, rej) => {
+      const r = indexedDB.open('camera-app', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('media', { keyPath: 'id', autoIncrement: true });
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    return dbp;
+  }
+  const tx = async (fn, rw = 'readonly') => {
+    const d = await db();
+    return new Promise((res, rej) => {
+      const t = d.transaction('media', rw), s = t.objectStore('media');
+      const q = fn(s);
+      t.oncomplete = () => res(q && q.result);
+      t.onerror = () => rej(t.error);
+    });
+  };
+  const put = item => tx(s => s.add(item), 'readwrite');
+  const all = () => tx(s => s.getAll());
+  const get = id => tx(s => s.get(id));
+  const del = id => tx(s => s.delete(id), 'readwrite');
+  const clear = () => tx(s => s.clear(), 'readwrite');
+
+  async function sweep() {
+    try {
+      const items = await all();
+      const old = items.filter(i => Date.now() - i.created > TTL);
+      for (const i of old) await del(i.id);
+    } catch {}
+  }
+  async function refreshCount() {
+    try { const n = (await all()).length; document.getElementById('count').textContent = n; document.getElementById('gal').textContent = n; }
+    catch { say('Local storage unavailable — captures cannot be kept'); }
+  }
+
+  // ---------- gallery ----------
+  const gallery = document.getElementById('gallery'), grid = document.getElementById('grid');
+  const urls = new Set();
+  const url = b => { const u = URL.createObjectURL(b); urls.add(u); return u; };
+  const freeUrls = () => { urls.forEach(u => URL.revokeObjectURL(u)); urls.clear(); };
+
+  async function openGallery() {
+    await sweep();
+    freeUrls(); grid.innerHTML = '';
+    const items = (await all()).sort((a, b) => b.created - a.created);
+    if (!items.length) grid.innerHTML = '<div id="empty">Nothing captured yet</div>';
+    for (const it of items) {
+      const t = document.createElement('div'); t.className = 't';
+      const img = document.createElement('img');
+      img.src = url(it.type === 'image' ? it.blob : it.poster || it.blob);
+      t.appendChild(img);
+      if (it.type === 'video') { const d = document.createElement('span'); d.className = 'd'; d.textContent = fmt(it.duration); t.appendChild(d); }
+      t.onclick = () => openViewer(it.id);
+      grid.appendChild(t);
+    }
+    gallery.classList.add('open');
+  }
+  const fmt = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  document.getElementById('gal').onclick = openGallery;
+  document.getElementById('galBtn').onclick = openGallery;
+  document.getElementById('galClose').onclick = () => { gallery.classList.remove('open'); freeUrls(); };
+  document.getElementById('clearAll').onclick = async () => {
+    if (!(await all()).length) return;
+    if (!confirm('Delete everything in the gallery? Items not saved to Photos are gone for good.')) return;
+    await clear(); refreshCount(); openGallery();
+  };
+
+  // ---------- viewer ----------
+  const viewer = document.getElementById('viewer'), stage = document.getElementById('stage');
+  let current = null;
+  async function openViewer(id) {
+    const it = await get(id); if (!it) return;
+    current = it;
+    stage.innerHTML = '';
+    const u = url(it.blob);
+    if (it.type === 'image') { const i = document.createElement('img'); i.src = u; stage.appendChild(i); }
+    else { const p = document.createElement('video'); p.src = u; p.controls = true; p.playsInline = true; p.autoplay = true; stage.appendChild(p); }
+    document.getElementById('vInfo').textContent = new Date(it.created).toLocaleString() + ' · ' + (it.blob.size / 1048576).toFixed(1) + ' MB';
+    viewer.classList.add('open');
+  }
+  document.getElementById('vBack').onclick = () => { viewer.classList.remove('open'); stage.innerHTML = ''; current = null; };
+  document.getElementById('vDel').onclick = async () => {
+    if (!current || !confirm('Delete this item?')) return;
+    await del(current.id); refreshCount();
+    viewer.classList.remove('open'); stage.innerHTML = ''; current = null; openGallery();
+  };
+  document.getElementById('vSave').onclick = async () => {
+    if (!current) return;
+    const it = current;
+    const ext = it.type === 'image' ? 'jpg' : (it.blob.type.includes('webm') ? 'webm' : 'mp4');
+    const file = new File([it.blob], 'capture-' + it.created + '.' + ext, { type: it.blob.type });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file] });
+      } else {
+        const a = document.createElement('a'); a.href = url(it.blob); a.download = file.name; a.click();
+      }
+    } catch (e) { if (e.name !== 'AbortError') say('Could not save: ' + e.message); return; }
+    if (confirm('Saved to Photos? Remove it from the temporary gallery?')) {
+      await del(it.id); refreshCount();
+      viewer.classList.remove('open'); stage.innerHTML = ''; current = null; openGallery();
+    }
+  };
+
+  sweep().then(refreshCount);
 </script>
 </body>
 </html>
