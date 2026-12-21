@@ -1207,3 +1207,528 @@ select {
     transition: none !important;
   }
 }
+
+/* =============================================================================================
+   Glass theme
+   Controls form a translucent layer that floats above the picture; the picture and the lists stay
+   plain. Blur is used on small floating controls only, so it costs next to nothing to draw.
+   ============================================================================================= */
+
+:root {
+  --g-fill: linear-gradient(145deg, rgba(255, 255, 255, 0.2), rgba(255, 255, 255, 0.07) 52%, rgba(255, 255, 255, 0.12));
+  --g-fill-strong: linear-gradient(145deg, rgba(255, 255, 255, 0.36), rgba(255, 255, 255, 0.16) 52%, rgba(255, 255, 255, 0.24));
+  --g-dim: linear-gradient(145deg, rgba(58, 58, 62, 0.5), rgba(22, 22, 24, 0.42)); /* over the live picture */
+  --g-thick: linear-gradient(160deg, rgba(72, 72, 78, 0.78), rgba(34, 34, 38, 0.8)); /* text-heavy surfaces */
+  --g-edge: rgba(255, 255, 255, 0.24);
+  --g-shine: inset 0 1px 0 rgba(255, 255, 255, 0.42), inset 0 -1px 0 rgba(255, 255, 255, 0.07);
+  --g-drop: 0 8px 24px rgba(0, 0, 0, 0.3);
+  --g-blur: blur(22px) saturate(170%);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring: cubic-bezier(0.34, 1.45, 0.5, 1);
+}
+
+/* --- the material --------------------------------------------------------------------------- */
+
+/* Controls that sit on the black bars: the glass is drawn (fill, edge light), nothing to blur. */
+.ctl,
+.round,
+.pill,
+.zoomchips,
+.chip,
+.seg,
+select {
+  background: var(--g-fill);
+  border: 0.5px solid var(--g-edge);
+  box-shadow: var(--g-shine), 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+/* Controls that float over the live picture: these really blur what is behind them. */
+.hud,
+.info,
+.hint,
+.tray {
+  background: var(--g-dim);
+  border: 0.5px solid var(--g-edge);
+  box-shadow: var(--g-shine), var(--g-drop);
+  -webkit-backdrop-filter: var(--g-blur);
+  backdrop-filter: var(--g-blur);
+}
+
+.tile .badge {
+  background: rgba(20, 20, 22, 0.62);
+  border: 0.5px solid rgba(255, 255, 255, 0.16);
+}
+
+.toast,
+.dialogbox {
+  background: var(--g-thick);
+  border: 0.5px solid var(--g-edge);
+  box-shadow: var(--g-shine), 0 18px 48px rgba(0, 0, 0, 0.5);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  backdrop-filter: blur(30px) saturate(180%);
+}
+
+/* --- touch: everything gives a little, then settles ------------------------------------------ */
+
+.ctl,
+.round,
+.pill,
+.chip,
+.zchip,
+.mode,
+.galbtn,
+.seg button,
+.tile {
+  transition: transform 0.38s var(--spring), background 0.3s var(--ease), color 0.25s var(--ease), box-shadow 0.3s var(--ease), opacity 0.25s var(--ease);
+}
+
+.ctl:active,
+.round:active,
+.pill:active,
+.chip:active,
+.zchip:active,
+.galbtn:active {
+  transform: scale(0.93);
+  background: var(--g-fill-strong);
+}
+
+.mode:active,
+.tile:active {
+  transform: scale(0.96);
+}
+
+/* --- top controls ---------------------------------------------------------------------------- */
+
+.ctl.open {
+  background: var(--g-fill-strong);
+}
+
+.ctl:disabled {
+  opacity: 0.4;
+}
+
+/* --- zoom / lenses --------------------------------------------------------------------------- */
+
+.zoomchips {
+  padding: 4px;
+  border-radius: 26px;
+}
+
+.zchip {
+  background: transparent;
+  transition: transform 0.38s var(--spring), width 0.32s var(--spring), background 0.3s var(--ease), color 0.25s var(--ease);
+}
+
+.zchip.on {
+  background: var(--g-fill-strong);
+  box-shadow: var(--g-shine), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+/* --- mode strip: the current mode sits in a glass capsule ------------------------------------ */
+
+.mode {
+  margin: 2px 0;
+  padding: 7px 13px;
+  border-radius: 17px;
+  border: 0.5px solid transparent;
+}
+
+.mode.on {
+  background: var(--g-fill);
+  border-color: var(--g-edge);
+  box-shadow: var(--g-shine), 0 3px 10px rgba(0, 0, 0, 0.25);
+}
+
+/* --- shutter row ----------------------------------------------------------------------------- */
+
+.shutter {
+  border: 3px solid rgba(255, 255, 255, 0.92);
+  background: radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.03) 70%);
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 8px 26px rgba(0, 0, 0, 0.45);
+  transition: transform 0.4s var(--spring);
+}
+
+.shutter:active {
+  transform: scale(0.95);
+}
+
+.shutter i {
+  background: linear-gradient(180deg, #fff, #e9e9ee);
+  box-shadow: inset 0 -2px 6px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: width 0.34s var(--spring), height 0.34s var(--spring), border-radius 0.34s var(--ease), background 0.25s var(--ease);
+}
+
+body[data-kind='video'] .shutter i,
+body.recording .shutter i,
+body.arming .shutter i {
+  background: linear-gradient(180deg, #ff5a50, #f0352b);
+}
+
+body.busy .shutter i {
+  background: linear-gradient(180deg, #a2a2a8, #85858b);
+}
+
+.galbtn {
+  border-radius: 15px;
+  border: 0.5px solid var(--g-edge);
+  box-shadow: var(--g-shine), 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+.still {
+  background: linear-gradient(180deg, #fff, #e6e6eb);
+  border: 0.5px solid rgba(255, 255, 255, 0.6);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.22), 0 6px 16px rgba(0, 0, 0, 0.4);
+}
+
+/* --- floating over the picture --------------------------------------------------------------- */
+
+.finder {
+  border-radius: 18px;
+}
+
+.hud,
+.info,
+.hint {
+  padding: 7px 13px;
+  border-radius: 18px;
+  animation: float-in 0.42s var(--ease) both;
+}
+
+.hint {
+  border-radius: 20px;
+  padding: 9px 15px;
+}
+
+.tray {
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  padding: 12px 12px 14px;
+  border-radius: 26px;
+  animation: rise-in 0.42s var(--ease) both;
+}
+
+.chip {
+  padding: 9px 15px;
+  border-radius: 19px;
+}
+
+.chip.on {
+  background: rgba(255, 255, 255, 0.94);
+  color: #000;
+  border-color: transparent;
+}
+
+.qr {
+  border: 0.5px solid rgba(255, 255, 255, 0.5);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), var(--g-drop);
+  animation: float-in 0.42s var(--ease) both;
+}
+
+.qr .pill {
+  background: rgba(0, 0, 0, 0.82);
+  border-color: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.panobar {
+  border: 0.5px solid var(--g-edge);
+  border-radius: 16px;
+  box-shadow: var(--g-shine), var(--g-drop);
+}
+
+.toast {
+  border-radius: 20px;
+  padding: 11px 17px;
+  animation: float-in 0.42s var(--ease) both;
+}
+
+.update {
+  border: 0.5px solid rgba(255, 255, 255, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6), var(--g-drop);
+  animation: float-in 0.42s var(--ease) both;
+}
+
+/* sliders: a wide glass thumb on a soft track */
+input[type='range']::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.26);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.25);
+}
+
+input[type='range']::-webkit-slider-thumb {
+  width: 38px;
+  height: 24px;
+  margin-top: -9px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #fff, #ececf1);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+
+/* --- buttons --------------------------------------------------------------------------------- */
+
+.pill {
+  min-height: 40px;
+  border-radius: 20px;
+}
+
+.pill.small {
+  border-radius: 16px;
+}
+
+/* colour is kept for the one main action and for destructive ones */
+.pill.primary {
+  background: linear-gradient(180deg, rgba(64, 156, 255, 0.96), rgba(10, 116, 240, 0.96));
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+.pill.danger {
+  background: linear-gradient(180deg, rgba(255, 99, 88, 0.92), rgba(232, 52, 42, 0.92));
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.pill.big {
+  background: linear-gradient(180deg, #fff, #e9e9ee);
+  border-color: transparent;
+  border-radius: 26px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+.pill.primary:active,
+.pill.danger:active,
+.pill.big:active {
+  filter: brightness(0.92);
+}
+
+.pill.primary:active {
+  background: linear-gradient(180deg, rgba(64, 156, 255, 0.96), rgba(10, 116, 240, 0.96));
+}
+
+.pill.danger:active {
+  background: linear-gradient(180deg, rgba(255, 99, 88, 0.92), rgba(232, 52, 42, 0.92));
+}
+
+.pill.big:active {
+  background: linear-gradient(180deg, #fff, #e9e9ee);
+}
+
+/* --- sheets, lists, dialogs (larger surfaces are more opaque) -------------------------------- */
+
+.sheet {
+  background: linear-gradient(180deg, #16161a, #050506 38%);
+  animation: sheet-in 0.44s var(--ease) both;
+}
+
+.start {
+  background: radial-gradient(120% 70% at 50% 0%, #1b1b21, #000 70%);
+}
+
+.group {
+  border-radius: 22px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.055));
+  border: 0.5px solid rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.row {
+  min-height: 52px;
+  padding: 9px 16px;
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+.switch {
+  width: 54px;
+  height: 30px;
+  border-radius: 15px;
+  background: rgba(120, 120, 128, 0.36);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: background 0.3s var(--ease);
+}
+
+.switch::after {
+  width: 32px;
+  height: 26px;
+  border-radius: 13px;
+  background: linear-gradient(180deg, #fff, #ececf1);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: transform 0.36s var(--spring);
+}
+
+.switch[aria-checked='true'] {
+  background: linear-gradient(180deg, #3ddc66, #2ac255);
+}
+
+.switch[aria-checked='true']::after {
+  transform: translateX(18px);
+}
+
+.seg {
+  border-radius: 14px;
+  padding: 3px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.seg button {
+  border-radius: 11px;
+}
+
+.seg button.on {
+  background: var(--g-fill-strong);
+  box-shadow: var(--g-shine), 0 2px 6px rgba(0, 0, 0, 0.3);
+}
+
+select {
+  border-radius: 14px;
+  padding: 9px 12px;
+}
+
+.dialog {
+  background: rgba(0, 0, 0, 0.42);
+  animation: fade-in 0.25s var(--ease) both;
+}
+
+.dialogbox {
+  border-radius: 28px;
+  padding: 22px 18px 16px;
+  animation: pop-in 0.42s var(--spring) both;
+}
+
+.tile .badge {
+  border-radius: 9px;
+  padding: 2px 7px;
+}
+
+.diag {
+  border-radius: 0 0 22px 22px;
+}
+
+/* --- motion ---------------------------------------------------------------------------------- */
+
+@keyframes float-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(26px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* --- people who ask for less transparency or less motion get exactly that --------------------- */
+
+@media (prefers-reduced-transparency: reduce) {
+  .ctl,
+  .round,
+  .pill,
+  .zoomchips,
+  .chip,
+  .seg,
+  select,
+  .mode.on {
+    background: #2c2c2e;
+  }
+
+  .hud,
+  .info,
+  .hint,
+  .tray,
+  .toast,
+  .dialogbox {
+    background: #1c1c1e;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .chip.on {
+    background: #fff;
+  }
+
+  .pill.primary {
+    background: #0a84ff;
+  }
+
+  .pill.danger {
+    background: #e8342a;
+  }
+
+  .pill.big {
+    background: #fff;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hud,
+  .info,
+  .hint,
+  .tray,
+  .qr,
+  .toast,
+  .update,
+  .sheet,
+  .dialog,
+  .dialogbox {
+    animation: none;
+  }
+
+  .ctl,
+  .round,
+  .pill,
+  .chip,
+  .zchip,
+  .mode,
+  .galbtn,
+  .shutter,
+  .shutter i,
+  .seg button,
+  .tile,
+  .switch,
+  .switch::after {
+    transition: none;
+  }
+}
