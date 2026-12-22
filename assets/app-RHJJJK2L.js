@@ -4481,7 +4481,7 @@ async function refreshGalleryButton() {
     const old = galleryUrl;
     galleryUrl = thumb ? URL.createObjectURL(thumb) : null;
     $("gal").style.backgroundImage = galleryUrl ? 'url("' + galleryUrl + '")' : "";
-    if (old) URL.revokeObjectURL(old);
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 1e3);
     if (darkroom.pending === 0) $("galprev").hidden = true;
   } catch (e) {
     log("gallery button", e);

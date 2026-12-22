@@ -78,7 +78,8 @@ try {
   const v = await videoProbe(page, recs[0].id, []);
   check('cinematic video saved and plays', recs[0].mode === 'cinematic' && v.w === 720 && v.h === 1280 && v.duration > 1.5, JSON.stringify({ w: v.w, h: v.h, d: v.duration, size: v.size }));
   check('cinematic has sound', v.hasAudio === true);
-  // background of a decoded frame must be blurred
+  // background of a decoded frame must be blurred (top right: the 9:16 crop puts hair in the top-left patch;
+  // against the face it measures about 0.42 without blur and 0.21 with it)
   const frame = await page.evaluate(async (id) => {
     const rec = await window.__cam.store.get(id);
     const vd = document.createElement('video'); vd.muted = true; vd.src = URL.createObjectURL(rec.blob);
@@ -87,11 +88,11 @@ try {
     const c = document.createElement('canvas'); c.width = vd.videoWidth; c.height = vd.videoHeight;
     const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(vd, 0, 0);
     const stat = (rx, ry, rw, rh) => { const x0 = Math.round(rx * c.width), y0 = Math.round(ry * c.height), w = Math.round(rw * c.width), h = Math.round(rh * c.height); const d = ctx.getImageData(x0, y0, w, h).data; const g = new Float32Array(w * h); for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; let lap = 0, n = 0; for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const k = y * w + x; lap += Math.abs(4 * g[k] - g[k - 1] - g[k + 1] - g[k - w] - g[k + w]); n++; } return lap / n; };
-    return { bg: stat(0.02, 0.03, 0.22, 0.2), face: stat(0.38, 0.14, 0.22, 0.2), png: c.toDataURL('image/jpeg', 0.85) };
+    return { bg: stat(0.72, 0.03, 0.26, 0.3), face: stat(0.38, 0.14, 0.22, 0.2), png: c.toDataURL('image/jpeg', 0.85) };
   }, recs[0].id);
   (await import('node:fs')).writeFileSync('out-cinematic-frame.jpg', Buffer.from(frame.png.split(',')[1], 'base64'));
   console.log('   cinematic frame: background sharpness', frame.bg.toFixed(2), 'face', frame.face.toFixed(2));
-  check('recorded frames have blurred background, sharp subject', frame.bg < frame.face * 0.5, JSON.stringify([frame.bg, frame.face]));
+  check('recorded frames have blurred background, sharp subject', frame.bg < frame.face * 0.3, JSON.stringify([frame.bg, frame.face]));
 
   check('no console errors', page.errors.length === 0, page.errors.join(' | '));
   check('no CSP violations', (await page.evaluate(() => window.__csp.length)) === 0, await page.evaluate(() => window.__csp.join(' | ')));
