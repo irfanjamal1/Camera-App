@@ -10,7 +10,7 @@ export async function open(browser, opts = {}) {
     viewport: opts.viewport || { width: 390, height: 844 },
     deviceScaleFactor: opts.dpr || 2,
     hasTouch: true,
-    isMobile: true,
+    isMobile: !opts.desktop,
     serviceWorkers: opts.serviceWorkers || 'block', // offline support is tested on its own (t9)
   });
   await ctx.addInitScript({ path: MOCK });

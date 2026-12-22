@@ -28,6 +28,34 @@ const ICONS = {
     ['circle', { cx: 12, cy: 14.5, r: 5.5 }],
   ],
   aspect: [['rect', { x: 4, y: 6, width: 16, height: 12, rx: 2 }]],
+  // modes (shown in the rail on wide screens)
+  lapse: [
+    ['circle', { cx: 12, cy: 12, r: 8.5, 'stroke-dasharray': '1.6 2.85' }],
+    ['path', { d: 'M12 7.5V12l3 2' }],
+  ],
+  slomo: [
+    ['circle', { cx: 12, cy: 12, r: 8.5 }],
+    ['circle', { cx: 12, cy: 12, r: 4, 'stroke-dasharray': '1.2 2.4' }],
+  ],
+  cinematic: [['path', { d: 'M4 10h16v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8zM4 10l-.6-3.2 15.7-3 .6 3.1L4 10M9 5.7l2.4 2.9M14 4.8l2.4 2.8' }]],
+  video: [
+    ['rect', { x: 2.5, y: 6.5, width: 13, height: 11, rx: 2.5 }],
+    ['path', { d: 'm15.5 10.8 6-3.3v9l-6-3.3' }],
+  ],
+  photo: [
+    ['path', { d: 'M5 7.5h2.6L9.2 5h5.6l1.6 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9.5a2 2 0 0 1 2-2z' }],
+    ['circle', { cx: 12, cy: 13, r: 3.5 }],
+  ],
+  portrait: [
+    ['circle', { cx: 12, cy: 8.5, r: 4 }],
+    ['path', { d: 'M4.5 20c.6-4 3.6-6 7.5-6s6.9 2 7.5 6' }],
+  ],
+  night: [['path', { d: 'M20 14.2A8.3 8.3 0 0 1 9.8 4a8.3 8.3 0 1 0 10.2 10.2z' }]],
+  pano: [['path', { d: 'M3 6.5c6 2 12 2 18 0v11c-6-2-12-2-18 0v-11z' }]],
+  native: [
+    ['rect', { x: 6.5, y: 2.5, width: 11, height: 19, rx: 2.5 }],
+    ['path', { d: 'M10.5 5.5h3' }],
+  ],
 };
 
 export function icon(name) {

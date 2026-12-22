@@ -961,6 +961,8 @@ body.recording .update {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
+  /* a definite cell, so max-height really limits the picture */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   overflow: hidden;
 }
@@ -1730,5 +1732,438 @@ select {
   .switch,
   .switch::after {
     transition: none;
+  }
+}
+
+/* =============================================================================================
+   Wide screens (desktop, laptop, tablet held sideways)
+   Modes in a rail on the left, picture in the middle, shutter dock on the right. Everything here is
+   inside a media query a phone never matches, upright or sideways.
+   ============================================================================================= */
+
+/* mode icons are only shown in the rail */
+.mode svg {
+  display: none;
+}
+
+@media (orientation: landscape) and (min-width: 900px) and (min-height: 601px) {
+  .app {
+    --rail: 164px;
+    /* the middle column is never wider than a 16:9 picture needs, so the rails stay next to it */
+    grid-template-columns: minmax(var(--rail), 1fr) minmax(0, calc((100vh - 136px) * 1.7778)) minmax(var(--rail), 1fr);
+    /* fixed rows: opening the zoom slider or changing mode never moves the picture */
+    grid-template-rows: 68px minmax(0, 1fr) 68px;
+    column-gap: 22px;
+    background: radial-gradient(90% 85% at 50% 45%, #1c1c21, #0c0c0e 60%, #050506);
+  }
+
+  .panel {
+    display: contents;
+  }
+
+  .view {
+    grid-area: 2 / 2;
+    overflow: visible;
+  }
+
+  .finder {
+    border-radius: 22px;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 30px 80px rgba(0, 0, 0, 0.55);
+  }
+
+  /* --- toolbar above the picture --- */
+
+  .top {
+    grid-area: 1 / 2;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 8px 2px;
+  }
+
+  .ctl:first-child {
+    margin-left: auto; /* centred, but still scrollable from the start when it does not fit */
+  }
+
+  .ctl:last-child {
+    margin-right: auto;
+  }
+
+  .ctl {
+    height: 38px;
+    padding: 0 14px;
+    border-radius: 19px;
+  }
+
+  /* --- mode rail --- */
+
+  .modes,
+  .bar {
+    border: 0.5px solid rgba(255, 255, 255, 0.1);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.04));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 18px 50px rgba(0, 0, 0, 0.35);
+  }
+
+  .modes {
+    grid-area: 1 / 1 / -1 / 2;
+    align-self: center;
+    justify-self: end;
+    width: 148px;
+    max-height: calc(100% - 24px);
+    flex-direction: column;
+    overflow: hidden auto;
+    scroll-snap-type: none;
+    padding: 8px;
+    border-radius: 26px;
+    transition: opacity 0.3s var(--ease);
+  }
+
+  .mode {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    margin: 0;
+    padding: 0 12px;
+    height: 42px;
+    border-radius: 18px;
+    font-size: 14px;
+    letter-spacing: 0;
+    text-align: left;
+    color: rgba(255, 255, 255, 0.7);
+  }
+
+  .mode svg {
+    display: block;
+    flex: 0 0 auto;
+    width: 20px;
+    height: 20px;
+  }
+
+  .mode span {
+    display: block;
+    text-transform: lowercase;
+  }
+
+  .mode span::first-letter {
+    text-transform: uppercase;
+  }
+
+  .mode.on {
+    color: var(--accent);
+  }
+
+  /* the mode cannot change during a recording */
+  body.recording .modes {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+
+  /* --- shutter dock --- */
+
+  .bar {
+    grid-area: 1 / 3 / -1 / 4;
+    align-self: center;
+    justify-self: start;
+    grid-template-columns: auto;
+    justify-items: center;
+    gap: 26px;
+    padding: 22px 18px;
+    border-radius: 38px;
+  }
+
+  .galbtn {
+    justify-self: center;
+    width: 64px;
+    height: 64px;
+    border-radius: 18px;
+  }
+
+  .galbtn span {
+    right: 6px;
+    bottom: 4px;
+    font-size: 12px;
+  }
+
+  .shutwrap {
+    width: 88px;
+    height: 88px;
+  }
+
+  .shutter i {
+    width: 70px;
+    height: 70px;
+  }
+
+  .shutter:active i {
+    width: 64px;
+    height: 64px;
+  }
+
+  body.recording .shutter i,
+  body.arming .shutter i {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+  }
+
+  .round {
+    justify-self: center;
+    width: 54px;
+    height: 54px;
+  }
+
+  /* takes the place of the flip button, which is hidden while recording */
+  .still {
+    left: 50%;
+    top: calc(100% + 28px);
+    width: 50px;
+    height: 50px;
+    margin: 0 0 0 -25px;
+  }
+
+  /* --- zoom: the slider opens beside the lens buttons, which stay where they are --- */
+
+  .zoom {
+    grid-area: 3 / 2;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 16px;
+  }
+
+  .zoomchips {
+    grid-column: 2;
+  }
+
+  .zoom input[type='range'] {
+    width: min(240px, 100%);
+  }
+
+  /* --- over the picture --- */
+
+  .hud,
+  .info {
+    top: 16px;
+    font-size: 14px;
+  }
+
+  .count {
+    font-size: 200px;
+  }
+
+  .tray {
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+    width: fit-content;
+    max-width: calc(100% - 32px);
+    margin: 0 auto;
+    padding: 14px 18px;
+  }
+
+  .tray input[type='range'] {
+    width: 340px;
+    max-width: 100%;
+  }
+
+  .chips {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .qrtext {
+    max-width: 360px;
+  }
+
+  /* --- gallery and viewer --- */
+
+  .sheethead {
+    padding: 18px 32px;
+  }
+
+  .sheethead h2 {
+    font-size: 19px;
+  }
+
+  .galgrid {
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 14px;
+    padding: 6px 32px 24px;
+  }
+
+  .tile {
+    border-radius: 18px;
+    box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.35);
+  }
+
+  .tile .badge {
+    left: 10px;
+    bottom: 10px;
+    font-size: 12px;
+  }
+
+  .empty {
+    padding-top: 26vh;
+    font-size: 17px;
+  }
+
+  .viewinfo {
+    font-size: 13px;
+  }
+
+  .viewstage {
+    padding: 0 104px;
+  }
+
+  .viewstage img,
+  .viewstage video {
+    border-radius: 16px;
+  }
+
+  .navs .pill {
+    position: absolute;
+    top: 50%;
+    width: 52px;
+    height: 52px;
+    margin-top: -26px;
+    border-radius: 50%;
+    font-size: 26px;
+  }
+
+  #viewprev {
+    left: 32px;
+  }
+
+  #viewnext {
+    right: 32px;
+  }
+
+  .sheetfoot {
+    justify-content: center;
+    gap: 14px;
+    padding: 18px 32px 24px;
+  }
+
+  .sheetfoot .pill {
+    min-width: 150px;
+  }
+
+  /* --- settings: a panel over the camera instead of a full page --- */
+
+  #settings {
+    align-items: center;
+    padding: 5vh 24px;
+    background: rgba(0, 0, 0, 0.6);
+    animation-name: fade-in;
+  }
+
+  #settings .sheethead,
+  #settings .setbody {
+    width: min(720px, 100%);
+    background: #17171a;
+  }
+
+  #settings .sheethead {
+    padding: 16px 20px;
+    border-radius: 30px 30px 0 0;
+  }
+
+  #settings .setbody {
+    padding: 0 24px 28px;
+    border-radius: 0 0 30px 30px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.25) transparent;
+  }
+
+  .dialogbox {
+    width: 380px;
+    padding: 28px 24px 20px;
+  }
+
+  .dialogbox p {
+    margin-bottom: 22px;
+    font-size: 16px;
+  }
+}
+
+/* enough room to say what each control is, not only its value */
+@media (orientation: landscape) and (min-width: 1240px) and (min-height: 601px) {
+  .app {
+    --rail: 196px;
+  }
+
+  .modes {
+    width: 172px;
+  }
+
+  .ctl::before {
+    content: attr(aria-label);
+    color: rgba(255, 255, 255, 0.62);
+    font-weight: 500;
+  }
+
+  .ctl svg {
+    order: -1;
+  }
+}
+
+@media (orientation: landscape) and (min-width: 900px) and (min-height: 601px) and (prefers-reduced-transparency: reduce) {
+  .modes,
+  .bar {
+    background: #1c1c1e;
+  }
+
+  #settings {
+    background: #000;
+  }
+}
+
+/* --- mouse and keyboard: nothing here applies to touch ----------------------------------------- */
+
+@media (hover: hover) and (pointer: fine) {
+  .ctl:hover,
+  .round:hover,
+  .pill:not(.primary):not(.danger):not(.big):hover,
+  .chip:not(.on):hover {
+    background: var(--g-fill-strong);
+  }
+
+  .pill.primary:hover,
+  .pill.danger:hover,
+  .galbtn:hover {
+    filter: brightness(1.12);
+  }
+
+  .zchip:not(.on):hover,
+  .mode:not(.on):hover,
+  .seg button:not(.on):hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+  }
+
+  .shutter:hover {
+    transform: scale(1.03);
+  }
+
+  .shutter:active {
+    transform: scale(0.95);
+  }
+
+  .tile img {
+    transition: transform 0.5s var(--ease);
+  }
+
+  .tile:hover img {
+    transform: scale(1.05);
+  }
+
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .tile:focus-visible {
+    outline-offset: -3px;
   }
 }
