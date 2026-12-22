@@ -57,7 +57,7 @@ try {
   t = Date.now();
   await shutter(page); await waitCount(page, 5, 120000); await waitIdle(page, 120000);
   recs = await records(page);
-  check('night photo saved (capped near 5 MP)', recs[0].mode === 'night' && recs[0].w * recs[0].h <= 5.1e6 && recs[0].w * recs[0].h > 4e6 && Math.abs(recs[0].w / recs[0].h - 0.75) < 0.01, JSON.stringify(recs[0]) + ' ' + (Date.now() - t) + ' ms');
+  check('night photo saved at full size', recs[0].mode === 'night' && recs[0].w === 3024 && recs[0].h === 4032, JSON.stringify(recs[0]) + ' ' + (Date.now() - t) + ' ms');
   await page.evaluate(() => { window.__mock.dim = 1; });
 
   console.log('T43 full-resolution burst and gallery');

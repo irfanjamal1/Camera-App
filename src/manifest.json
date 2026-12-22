@@ -1,0 +1,15 @@
+{
+  "name": "Camera",
+  "short_name": "Camera",
+  "description": "Photos and videos that stay on this device",
+  "lang": "en",
+  "start_url": "../",
+  "scope": "../",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    { "src": "%ICON192%", "sizes": "192x192", "type": "image/png" },
+    { "src": "%ICON512%", "sizes": "512x512", "type": "image/png" }
+  ]
+}

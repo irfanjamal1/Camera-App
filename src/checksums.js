@@ -2,5 +2,6 @@
 export default {
   "vendor/tflite/tflite-simd.wasm": "2f94d03bec242991db8e34be18802dcd136125f036370a76a050c940c4a07498",
   "vendor/tflite/tflite.wasm": "23eb7aeab713db51e76559d8ed3dbbd3942d007bd1b06dcd7907b5cd68439b5e",
-  "vendor/models/selfie_segmentation.tflite": "8d13b7fae74af625c641226813616a2117bd6bca19eb3b75574621fc08557f27"
+  "vendor/models/selfie_segmentation.tflite": "8d13b7fae74af625c641226813616a2117bd6bca19eb3b75574621fc08557f27",
+  "vendor/models/subject.bin": "076ed6102fb3ffc995251a404730da501c684e8a328ef69b2f2d08483d5c0951"
 };

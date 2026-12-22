@@ -1,11 +1,10 @@
 // Group 3: Portrait and Cinematic (on-device segmentation).
-import { startServer, stopServer, launch, open, count, waitCount, waitIdle, records, clearStore, samples, videoProbe, setMode, shutter, ctl, color, MARK, check, summary, dump, patchStats } from './h.mjs';
+import { startServer, stopServer, launch, open, count, waitCount, waitIdle, records, clearStore, samples, videoProbe, setMode, shutter, ctl, color, MARK, check, summary, dump, patchStats, patchGap, scene } from './h.mjs';
 await startServer();
 const browser = await launch();
 try {
   const page = await open(browser);
-  await page.evaluate(async () => { window.__mock.image = await window.__mock.loadImage('/fx/astronaut.png'); });
-  await page.waitForTimeout(300);
+  await scene(page, 'astronaut.png');
 
   console.log('reference: plain photo of the same scene');
   await shutter(page); await waitCount(page, 1); await waitIdle(page);
@@ -32,8 +31,8 @@ try {
   const pBg = await patchStats(page, por.id, BG);
   const pFace = await patchStats(page, por.id, FACE);
   await dump(page, por.id, 'out-portrait.jpg');
-  console.log('   background sharpness', refBg.sharp.toFixed(2), '->', pBg.sharp.toFixed(2), '| face sharpness', refFace.sharp.toFixed(2), '->', pFace.sharp.toFixed(2));
-  check('background is strongly blurred', pBg.sharp < refBg.sharp * 0.35, refBg.sharp + ' -> ' + pBg.sharp);
+  console.log('   background sharpness', refBg.coarse.toFixed(2), '->', pBg.coarse.toFixed(2), '| face sharpness', refFace.sharp.toFixed(2), '->', pFace.sharp.toFixed(2));
+  check('background is strongly blurred', pBg.coarse < refBg.coarse * 0.45, refBg.coarse + ' -> ' + pBg.coarse);
   check('subject stays sharp', pFace.sharp > refFace.sharp * 0.85, refFace.sharp + ' -> ' + pFace.sharp);
   check('overall brightness unchanged', Math.abs(pBg.mean - refBg.mean) < 25 && Math.abs(pFace.mean - refFace.mean) < 8, JSON.stringify([refBg.mean, pBg.mean, refFace.mean, pFace.mean]));
 
@@ -45,21 +44,24 @@ try {
   await shutter(page);
   await waitCount(page, 3, 30000); await waitIdle(page);
   recs = await records(page);
-  const lowBg = await patchStats(page, recs[0].id, BG);
-  check('less blur at f/16 than at f/4', lowBg.sharp > pBg.sharp * 1.3, pBg.sharp + ' vs ' + lowBg.sharp);
+  const gaps = [await patchGap(page, por.id, refId, BG), await patchGap(page, recs[0].id, refId, BG)]; // from the photo without blur
+  console.log('   background, distance from the plain photo at f/4 and f/16:', gaps.map((x) => x.toFixed(2)).join(', '));
+  check('less blur at f/16 than at f/4', gaps[1] > 0.5 && gaps[1] < gaps[0] * 0.8, gaps.join(' '));
   await ctl(page, 'depth').tap();
   await page.locator('#tray input[type=range]').evaluate((n) => { n.value = '7'; n.dispatchEvent(new Event('input', { bubbles: true })); n.dispatchEvent(new Event('change', { bubbles: true })); });
   await page.locator('#finder').tap({ position: { x: 60, y: 60 } });
 
-  console.log('T13c nobody in frame');
-  await page.evaluate(async () => { window.__mock.image = await window.__mock.loadImage('/fx/rocket.png'); });
-  await page.waitForTimeout(600);
+  console.log('T13c nobody in frame: the main thing stays sharp');
+  await scene(page, 'rocket.png');
   await shutter(page);
   await waitCount(page, 4, 30000); await waitIdle(page);
   recs = await records(page);
+  const rocket = await patchStats(page, recs[0].id, [0.46, 0.4, 0.08, 0.3]);
+  const tower = await patchStats(page, recs[0].id, [0.04, 0.3, 0.14, 0.4]);
   const toast = await page.locator('#toast').textContent();
-  check('tells the user when no person is found', /No person found/.test(toast), toast);
-  await page.evaluate(async () => { window.__mock.image = await window.__mock.loadImage('/fx/astronaut.png'); });
+  check('the rocket stays sharp, the towers beside it do not', rocket.sharp > 2 && tower.sharp < rocket.sharp * 0.4, rocket.sharp + ' vs ' + tower.sharp);
+  check('no complaint about a missing person', !/person|without blur/i.test(toast), toast);
+  await scene(page, 'astronaut.png');
 
   console.log('T14 cinematic');
   await clearStore(page);
@@ -93,6 +95,17 @@ try {
   (await import('node:fs')).writeFileSync('out-cinematic-frame.jpg', Buffer.from(frame.png.split(',')[1], 'base64'));
   console.log('   cinematic frame: background sharpness', frame.bg.toFixed(2), 'face', frame.face.toFixed(2));
   check('recorded frames have blurred background, sharp subject', frame.bg < frame.face * 0.3, JSON.stringify([frame.bg, frame.face]));
+
+  console.log('T13d nobody in frame, on a phone without the portrait engine (iOS 16 and older)');
+  const old = await open(browser, { init: () => { delete window.OffscreenCanvas; } });
+  await scene(old, 'rocket.png');
+  await setMode(old, 'portrait');
+  await shutter(old); await waitCount(old, 1, 30000); await waitIdle(old);
+  const told = await old.locator('#toast').textContent();
+  const [kept] = await records(old);
+  check('the photo is there, and says why nothing is blurred', kept.mode === 'portrait' && kept.w === 960 && /No person found/.test(told), told + ' ' + JSON.stringify(kept));
+  check('no console errors there either', old.errors.length === 0, old.errors.join(' | '));
+  await old.context().close();
 
   check('no console errors', page.errors.length === 0, page.errors.join(' | '));
   check('no CSP violations', (await page.evaluate(() => window.__csp.length)) === 0, await page.evaluate(() => window.__csp.join(' | ')));

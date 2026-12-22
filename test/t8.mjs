@@ -161,7 +161,8 @@ try {
   console.log('T47 connection dropped by the system between two captures');
   await page.evaluate(() => {
     const real = IDBDatabase.prototype.transaction;
-    IDBDatabase.prototype.transaction = function () {
+    IDBDatabase.prototype.transaction = function (...a) {
+      if (this.name === 'camera-takes') return real.apply(this, a); // the pieces of recordings, see rescue.js
       IDBDatabase.prototype.transaction = real;
       throw new DOMException('Connection to Indexed Database server lost. Refresh the page to try again', 'UnknownError');
     };
@@ -173,9 +174,10 @@ try {
   await ctx.close();
 
   // -------------------------------------------------------------------------------------------
-  console.log('T48 slow developing never holds the shutter');
+  console.log('T48 slow developing never holds the shutter (a phone without the photo engine)');
   ctx = await newCtx();
   page = await appPage(ctx, () => {
+    delete window.OffscreenCanvas; // no engine: everything is developed on the page
     // Encoding a full photo takes 1.2 s (thumbnails stay fast).
     const real = HTMLCanvasElement.prototype.toBlob;
     HTMLCanvasElement.prototype.toBlob = function (cb, type, q) {
@@ -297,6 +299,71 @@ try {
   check('the old database is emptied (expired one included)', left === 0, 'left ' + left);
   await page.reload(); await ready(page); await page.waitForTimeout(800);
   check('no duplicates on the next launch', (await count(page)) === 2);
+  check('no console errors', page.errors.length === 0, page.errors.join(' | '));
+  await ctx.close();
+
+  // -------------------------------------------------------------------------------------------
+  console.log('T51a a browser that takes no files into its database (Safari in a private tab)');
+  ctx = await newCtx();
+  page = await appPage(ctx, () => {
+    const real = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (v) {
+      if (![v.blob, v.thumb, v.original].some((x) => x instanceof Blob)) return real.apply(this, arguments);
+      const req = this.count();
+      Object.defineProperty(this.transaction, 'error', { value: new DOMException('Error preparing Blob/File data to be stored in object store', 'UnknownError') });
+      this.transaction.abort();
+      return req;
+    };
+  });
+  await shutter(page); await waitCount(page, 1, 8000); await waitIdle(page, 8000);
+  await shutter(page); await waitCount(page, 2, 8000); await waitIdle(page, 8000);
+  st = await status(page);
+  check('photos are written all the same, as bytes', st.mode === 'disk' && st.inMemory === 0 && st.memOnly === 0, JSON.stringify(st));
+  await page.reload(); await ready(page); await page.waitForTimeout(500);
+  recs = await records(page);
+  check('and come back as files after a relaunch', recs.length === 2 && recs.every((r) => r.mime === 'image/jpeg' && r.size > 10000 && r.thumb > 500 && r.w === 960), JSON.stringify(recs));
+  check('nobody was bothered with it', page.errors.length === 0 && (await page.evaluate(() => document.getElementById('toast').hidden)), page.errors.join(' | '));
+  await ctx.close();
+
+  // -------------------------------------------------------------------------------------------
+  console.log('T51b an improved version takes the place of a capture');
+  ctx = await newCtx();
+  page = await appPage(ctx);
+  const swapped = await page.evaluate(async () => {
+    const s = window.__cam.store;
+    const blob = (t) => new Blob([t], { type: 'video/mp4' });
+    const text = async (uid) => { const r = await s.get(uid); return r && (await r.blob.text()) + '|' + (r.original ? await r.original.text() : '-') + '|' + r.created + '|' + r.size; };
+    const now = Date.now();
+    const out = {};
+    // while its first write is still waiting
+    const a = s.add({ type: 'video', blob: blob('first'), created: now - 3000 });
+    const swap = await s.replace(a.uid, { blob: blob('better'), original: a.blob });
+    out.early = [!!swap, swap.uid === a.uid, await text(a.uid) === 'better|first|' + (now - 3000) + '|6'];
+    await s.settled();
+    out.stored = await text(a.uid) === 'better|first|' + (now - 3000) + '|6';
+    // from disk, and seen by the list at once
+    const b = s.add({ type: 'video', blob: blob('bbb'), created: now - 2000 });
+    await s.settled();
+    await s.replace(b.uid, { blob: blob('BBBB'), original: b.blob });
+    const list = await s.all();
+    out.list = [list.length === 2, list[0].uid === b.uid, await list[0].blob.text() === 'BBBB'];
+    await s.settled();
+    // deleted meanwhile: stays deleted, also when the delete falls between replacing and writing
+    const c = s.add({ type: 'video', blob: blob('c'), created: now - 1000 });
+    await s.replace(c.uid, { blob: blob('CC') });
+    await s.del(c.uid);
+    await s.settled();
+    out.deleted = [await s.get(c.uid) === null, (await s.replace(c.uid, { blob: blob('CCC') })) === null];
+    await s.settled();
+    out.count = await s.count();
+    return { ...out, a: a.uid, b: b.uid };
+  });
+  check('it replaces a capture that is still being written', swapped.early.every(Boolean) && swapped.stored, JSON.stringify(swapped));
+  check('it shows in the gallery at once, in the same place', swapped.list.every(Boolean), JSON.stringify(swapped));
+  check('a capture deleted meanwhile does not come back', swapped.deleted.every(Boolean) && swapped.count === 2, JSON.stringify(swapped));
+  await page.reload(); await ready(page); await waitIdle(page);
+  const after = await page.evaluate(async ([a, b]) => { const s = window.__cam.store; const r = [await s.get(a), await s.get(b)]; return [await r[0].blob.text(), await r[0].original.text(), await r[1].blob.text(), await s.count()]; }, [swapped.a, swapped.b]);
+  check('both versions are on the disk after a restart', after.join() === 'better,first,BBBB,2', after.join());
   check('no console errors', page.errors.length === 0, page.errors.join(' | '));
   await ctx.close();
 } finally {

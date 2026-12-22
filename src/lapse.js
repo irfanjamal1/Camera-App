@@ -2,36 +2,51 @@
 // it should have on playback instead of the time it was captured.
 
 import { Mp4Encoder } from './mp4.js';
-import { makeCanvas, freeCanvas, even, log, FrameLoop } from './util.js';
+import { fitDims, drawCover, areas } from './paint.js';
+import { makeCanvas, freeCanvas, log, FrameLoop } from './util.js';
 
 const OUT_FPS = 30;
 const FRAME_US = 1e6 / OUT_FPS;
 
-export function fitDims(vw, vh, maxLong) {
-  const s = Math.min(1, maxLong / Math.max(vw, vh));
-  return { w: even(vw * s), h: even(vh * s) };
-}
+export { fitDims, drawCover };
 
-/** Draw the current video frame so it covers the canvas (centre crop), optionally mirrored. */
-export function drawCover(ctx, video, W, H, mirror) {
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
-  if (!vw || !vh) return false;
-  const ar = W / H;
-  let sw = vw;
-  let sh = vw / ar;
-  if (sh > vh) {
-    sh = vh;
-    sw = vh * ar;
+/**
+ * The camera measures the light anew all the time, and between the pictures of a time-lapse that shows as flicker. Each picture gets
+ * the brightness that the ones before it lead to expect. Slow changes like dusk stay, and so do real ones like a lamp switched on.
+ */
+export class Steady {
+  constructor() {
+    this.before = null; // brightness of 64 areas of the last picture
+    this.light = 1; // all changes so far
+    this.even = 1; // the same, smoothed
   }
-  if (mirror) {
+
+  /** Corrects the picture on this canvas. */
+  apply(ctx) {
+    const { canvas } = ctx;
+    const now = areas((g) => g.drawImage(canvas, 0, 0, 64, 64));
+    if (this.before) {
+      // The middle value of all areas: something that moves through the picture does not count. Dark areas are mostly noise.
+      const change = now.map((v, i) => (v + 4) / (this.before[i] + 4)).sort((a, b) => a - b)[32];
+      this.light *= change;
+      const real = change > 1.35 || change < 0.74;
+      this.even = real ? this.light : this.even + (this.light - this.even) * 0.25;
+    }
+    this.before = now;
+    const gain = Math.min(1.2, Math.max(0.8, this.even / this.light));
+    if (Math.abs(gain - 1) < 0.008) return;
     ctx.save();
-    ctx.translate(W, 0);
-    ctx.scale(-1, 1);
+    if (gain < 1) {
+      ctx.fillStyle = '#000';
+      ctx.globalAlpha = 1 - gain;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    } else {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = gain - 1;
+      ctx.drawImage(canvas, 0, 0);
+    }
+    ctx.restore();
   }
-  ctx.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, W, H);
-  if (mirror) ctx.restore();
-  return true;
 }
 
 export class Lapse {
@@ -58,6 +73,8 @@ export class Lapse {
       throw new Error('Cancelled');
     }
     this.running = true;
+    this.steady = new Steady();
+    this.late = 0; // hold-ups so far
     this.t0 = performance.now();
     this._capture();
     this._arm();
@@ -75,8 +92,14 @@ export class Lapse {
 
   _arm() {
     if (!this.running) return;
-    // Drift-free schedule: frame n is due at t0 + n * interval.
-    const due = this.t0 + this.frames * this.o.interval;
+    // Drift-free schedule: frame n is due at t0 + n * interval. After a hold-up of more than a whole interval it goes on from now:
+    // catching up would put the same picture into the film several times.
+    let due = this.t0 + this.late + this.frames * this.o.interval;
+    const behind = performance.now() - due;
+    if (behind > this.o.interval) {
+      this.late += behind;
+      due += behind;
+    }
     this.timer = setTimeout(() => {
       if (!this.running) return;
       this._capture();
@@ -87,6 +110,7 @@ export class Lapse {
   _capture() {
     try {
       if (!drawCover(this.ctx, this.o.video, this.canvas.width, this.canvas.height, this.o.mirror)) return;
+      this.steady.apply(this.ctx);
       this.enc.add(this.canvas, this.frames * FRAME_US);
       this.frames++;
       this.o.onTick && this.o.onTick(this.frames, this.frames / OUT_FPS);
@@ -98,7 +122,7 @@ export class Lapse {
       log('lapse capture', e);
       this.error = e;
       this.running = false;
-      this.o.onLimit && this.o.onLimit();
+      this.o.onLimit && this.o.onLimit(e);
     }
   }
 
@@ -106,12 +130,13 @@ export class Lapse {
     return (performance.now() - this.t0) / 1000;
   }
 
-  async stop() {
+  /** @param {(() => void) | null} alive called while the encoder still gets on */
+  async stop(alive = null) {
     this.running = false;
     clearTimeout(this.timer);
     try {
-      const blob = await this.enc.finish();
-      return { blob, duration: this.frames / OUT_FPS, frames: this.frames, w: this.canvas.width, h: this.canvas.height };
+      const blob = await this.enc.finish(null, alive);
+      return { blob, duration: this.enc.duration, frames: this.frames, w: this.canvas.width, h: this.canvas.height };
     } finally {
       freeCanvas(this.canvas);
     }
@@ -152,7 +177,7 @@ export class SloMo {
     this.running = true;
     this.t0 = 0;
     this.prevT = -1;
-    this.loop = new FrameLoop(v, (now) => this._frame(now), { fallbackFps: 60 }).start();
+    this.loop = new FrameLoop(v, (now, about) => this._frame(now, about), { fallbackFps: 60 }).start();
     return this;
   }
 
@@ -172,11 +197,13 @@ export class SloMo {
     this.k++;
   }
 
-  _frame(now) {
+  _frame(now, about) {
     if (!this.running) return;
     try {
+      // A busy page gets the picture late, and motion would stutter at half speed. Safari tells when the picture came from the camera.
+      if (about && Math.abs(now - about.captureTime) < 500) now = about.captureTime;
       if (!this.t0) this.t0 = now;
-      const t = now - this.t0; // real milliseconds since the recording began
+      const t = Math.max(now - this.t0, this.prevT + 1); // real milliseconds since the recording began
       if (!drawCover(this.cctx, this.o.video, this.w, this.h, this.o.mirror)) return;
       this.sources++;
       const f = this.o.factor;
@@ -234,12 +261,13 @@ export class SloMo {
     return this.prevT > 0 ? this.prevT / 1000 : 0;
   }
 
-  async stop() {
+  /** @param {(() => void) | null} alive called while the encoder still gets on */
+  async stop(alive = null) {
     this.running = false;
     if (this.loop) this.loop.stop();
     const real = this.seconds;
     try {
-      const blob = await this.enc.finish();
+      const blob = await this.enc.finish(null, alive);
       return {
         blob,
         duration: this.k / OUT_FPS,

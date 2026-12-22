@@ -22,6 +22,14 @@ export function cropRect(vw, vh, ar, zoom = 1) {
   return { sx: (vw - w) / 2, sy: (vh - h) / 2, sw: w, sh: h };
 }
 
+/** The same rectangle in whole camera pixels, for the photo engine. */
+export function cropPixels(vw, vh, ar, zoom = 1) {
+  const r = cropRect(vw, vh, ar, zoom);
+  const w = Math.min(vw, Math.max(2, Math.round(r.sw)));
+  const h = Math.min(vh, Math.max(2, Math.round(r.sh)));
+  return { x: Math.round((vw - w) / 2), y: Math.round((vh - h) / 2), w, h };
+}
+
 // iOS caps a canvas at 16,777,216 pixels; stay under it with some margin.
 export const MAX_CANVAS_PIXELS = 16000000;
 
@@ -165,7 +173,7 @@ export async function applyMatrix(canvas, m) {
       d[i + 2] = c0 * r + c1 * g + c2 * b + c3;
     }
     ctx.putImageData(img, 0, y);
-    if (y + strip < H) await pause();
+    if (y + strip < H && !document.hidden) await pause(); // in the background a timer takes a whole second
   }
 }
 

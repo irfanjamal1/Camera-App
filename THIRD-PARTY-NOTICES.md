@@ -4,9 +4,9 @@ Everything below is shipped inside this repository; nothing is fetched from else
 
 | Component | Version | Licence | Where |
 | --- | --- | --- | --- |
-| [mp4-muxer](https://github.com/Vanilagy/mp4-muxer) | 5.2.2 | MIT (`licenses/mp4-muxer-MIT.txt`) | bundled in `assets/` |
 | [jsQR](https://github.com/cozmo/jsQR) | 1.4.0 | Apache-2.0 (`licenses/Apache-2.0.txt`) | bundled in `assets/` |
 | MediaPipe Selfie Segmentation model (Google), from the npm package `@mediapipe/selfie_segmentation` | 0.1.1675465747 | Apache-2.0 | `vendor/models/selfie_segmentation.tflite` |
+| MediaPipe [magic touch](https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite) interactive segmenter (Google), model card of 13 March 2023. **Changed here:** the weights were converted from 16-bit floats to 8-bit integers and packed by `tools/pack-subject.mjs` | float32/1 | Apache-2.0 | `vendor/models/subject.bin` |
 | TensorFlow Lite WebAssembly runtime with XNNPACK, as distributed in the [Jitsi Meet](https://github.com/jitsi/jitsi-meet) repository (`react/features/stream-effects/virtual-background/vendor/tflite`) | – | Apache-2.0 (Jitsi Meet, TensorFlow); BSD-3-Clause (XNNPACK); MIT (Emscripten runtime) | `vendor/tflite/*.wasm`, `src/vendor/*.js` |
 | [esbuild](https://github.com/evanw/esbuild) (build tool only, not shipped) | 0.28.2 | MIT | – |
 
@@ -16,6 +16,7 @@ SHA-256 of the binary files:
 2f94d03bec242991db8e34be18802dcd136125f036370a76a050c940c4a07498  vendor/tflite/tflite-simd.wasm
 23eb7aeab713db51e76559d8ed3dbbd3942d007bd1b06dcd7907b5cd68439b5e  vendor/tflite/tflite.wasm
 8d13b7fae74af625c641226813616a2117bd6bca19eb3b75574621fc08557f27  vendor/models/selfie_segmentation.tflite
+076ed6102fb3ffc995251a404730da501c684e8a328ef69b2f2d08483d5c0951  vendor/models/subject.bin
 ```
 
 TensorFlow Lite statically includes further open-source components under permissive licences; they

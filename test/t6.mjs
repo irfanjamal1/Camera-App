@@ -163,7 +163,7 @@ try {
   check('mode hint sits in the lower part of the viewfinder', !!hintBox && hintBox.y > finderBox.y + finderBox.height * 0.6 && hintBox.y + hintBox.height < finderBox.y + finderBox.height, JSON.stringify(hintBox));
   await setMode(page, 'portrait');
   await page.waitForFunction(() => !document.getElementById('fx').hidden, null, { timeout: 20000 });
-  await page.waitForFunction(() => /nothing is blurred/.test(document.getElementById('hint').textContent) && !document.getElementById('hint').hidden, null, { timeout: 15000 });
+  await page.waitForFunction(() => /No person in view/.test(document.getElementById('hint').textContent) && !document.getElementById('hint').hidden, null, { timeout: 15000 });
   await ctl(page, 'depth').tap();
   await page.waitForTimeout(200);
   check('hint hidden while the depth tray is open', !(await page.locator('#hint').isVisible()) && (await page.locator('#tray').isVisible()));

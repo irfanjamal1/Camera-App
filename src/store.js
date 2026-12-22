@@ -11,8 +11,9 @@
 //    for every other tab that has the database open, forever if that tab never lets go, and that is
 //    exactly how the previous version of this app could hang. A schema change gets a new database name.
 //
-// Record: { uid, id (= uid), type: 'image' | 'video', blob, thumb, created, w, h, duration, mode, size }
-// uid starts with the capture time, so uid order is capture order.
+// Record: { uid, id (= uid), type: 'image' | 'video', blob, thumb, created, w, h, duration, mode, size, original }
+// uid starts with the capture time, so uid order is capture order. original is the file as it was recorded,
+// kept while an enhanced version stands in its place.
 
 import { log, errText } from './util.js';
 
@@ -23,8 +24,8 @@ const STORE = 'media';
 /** Captures that were never saved are removed after this long. */
 export const TTL_MS = 24 * 60 * 60 * 1000;
 
-/** Time limits (ms). Exported so tests can shorten them. */
-export const LIMITS = { open: 2500, read: 2500, write: 10000, writePerMB: 100 };
+/** Time limits (ms). Exported so tests can shorten them. list: once the disk has begun to answer. */
+export const LIMITS = { open: 2500, read: 2500, list: 15000, write: 10000, writePerMB: 100 };
 
 const state = {
   mode: 'starting', // 'starting' | 'disk' | 'memory'
@@ -37,14 +38,21 @@ const state = {
 
 const live = new Map(); // uid -> record held in memory (being written, or could not be written)
 const gone = new Set(); // uids deleted while their write was still in flight
+const removed = new Set(); // uids deleted since the app started: a better version that comes late must not bring them back
+let wipes = 0; // how often everything was deleted
+let known = new Map(); // uid -> what the disk held when it was last read, used while a long write keeps reads waiting
+let listings = 0; // reads of everything that are running
 let db = null;
 let opening = null;
 let hooks = {
   onChange() {},
   /** @param {string} _message */
   onNotice(_message) {},
+  onClear() {},
 };
 let writeChain = Promise.resolve();
+let wipedTo = ''; // 'Delete all' was asked while the disk did not answer: what has a smaller uid goes when it does
+const WIPED = 'cam.wiped'; // the same for the next start (local storage)
 let pendingWrites = 0;
 let uidSeq = 0;
 let changeTimer = 0;
@@ -60,11 +68,16 @@ function changed() {
   }, 0);
 }
 
+const stamp = (ms) => ms.toString(36).padStart(9, '0');
+
 function makeUid(created) {
   uidSeq = (uidSeq + 1) % 46656;
   const rand = Math.floor(Math.random() * 46656);
-  return created.toString(36).padStart(9, '0') + '-' + uidSeq.toString(36).padStart(3, '0') + rand.toString(36).padStart(3, '0');
+  return stamp(created) + '-' + uidSeq.toString(36).padStart(3, '0') + rand.toString(36).padStart(3, '0');
 }
+
+/** Deleted, but its row may still be on the disk for a moment, or until the disk answers again. */
+const deleted = (uid) => gone.has(uid) || removed.has(uid) || uid < wipedTo;
 
 const timeoutError = (what) => Object.assign(new Error(what + ' did not respond'), { timeout: true });
 
@@ -135,7 +148,7 @@ function openDb() {
   return opening;
 }
 
-/** One time-boxed transaction. work(store) may return a request whose result becomes the value. */
+/** One time-boxed transaction. work(store, allow) may return a request whose result becomes the value. allow(ms): a new limit from now on. */
 function txOnce(mode, work, ms) {
   return openDb().then(
     (d) =>
@@ -144,12 +157,17 @@ function txOnce(mode, work, ms) {
         let req;
         let done = false;
         let timedOut = false;
-        const timer = setTimeout(() => {
-          if (done) return;
-          done = true;
-          timedOut = true;
-          reject(timeoutError('Local storage'));
-        }, ms);
+        let timer;
+        const allow = (ms) => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            timedOut = true;
+            reject(timeoutError('Local storage'));
+          }, ms);
+        };
+        allow(ms);
         const finish = (fn, v) => {
           if (done) return;
           done = true;
@@ -158,7 +176,7 @@ function txOnce(mode, work, ms) {
         };
         try {
           t = d.transaction(STORE, mode);
-          req = work(t.objectStore(STORE));
+          req = work(t.objectStore(STORE), allow);
         } catch (e) {
           // Typically "connection lost": drop it so the next call opens a fresh one.
           if (db === d) db = null;
@@ -179,16 +197,25 @@ function txOnce(mode, work, ms) {
   );
 }
 
-/** A transaction with one retry on a dropped connection. */
+/** WebKit takes no files into the database of a private tab: "Error preparing Blob/File data to be stored". */
+export const refusesFiles = (e) => /blob|file data/i.test((e && e.message) || '');
+
+/** A transaction with one retry: iOS drops connections, and aborts running transactions when it suspends the app. */
 async function tx(mode, work, ms) {
   try {
     return await txOnce(mode, work, ms);
   } catch (e) {
-    if (!e || !e.stale) throw e;
-    log('storage: reconnecting', e);
+    if (!e || e.timeout || e.name === 'QuotaExceededError' || refusesFiles(e)) throw e;
+    log(e.stale ? 'storage: reconnecting' : 'storage: trying once more', e);
     return txOnce(mode, work, ms);
   }
 }
+
+/** A read that ran out of time because one of our own writes is still running says nothing about the disk. */
+const justBusy = (e) => !!(e && e.timeout && pendingWrites && state.mode === 'disk');
+
+/** Time limit for something small. It has to wait for a list that is being read, and with `write` it also waits for a write that is running. */
+const patience = (write = false) => LIMITS.read + (listings ? LIMITS.list : 0) + (write && pendingWrites ? LIMITS.write : 0);
 
 function toMemory(reason) {
   if (state.mode === 'memory') return;
@@ -198,15 +225,42 @@ function toMemory(reason) {
   changed();
 }
 
+/** Is there something the disk should have by now? */
+const behind = () => !!wipedTo || [...live.values()].some((r) => r.memOnly && !r.writing);
+
 /** The disk answered after all: write out whatever was kept in memory. */
 function recover(why) {
-  if (state.mode === 'disk' && ![...live.values()].some((r) => r.memOnly && !r.writing)) return;
+  if (state.mode === 'disk' && !behind()) return;
   log('storage: disk available', why || '');
   state.mode = 'disk';
   state.reason = '';
   state.failures = 0;
+  if (wipedTo) wipe();
   for (const rec of live.values()) if (rec.memOnly && !rec.writing) queueWrite(rec);
   changed();
+}
+
+/** Carry out a 'Delete all' that the disk did not hear of. Until that has worked nothing of it is shown, see deleted(). */
+function wipe() {
+  const to = wipedTo;
+  tx('readwrite', (s) => s.delete(IDBKeyRange.upperBound(to, true)), LIMITS.write).then(
+    () => {
+      if (wipedTo !== to) return; // asked once more meanwhile
+      wipedTo = '';
+      note(null);
+    },
+    (e) => log('storage: wipe', e)
+  );
+}
+
+/** Remember a 'Delete all' for the next start. */
+function note(time) {
+  try {
+    if (time) localStorage.setItem(WIPED, String(time));
+    else localStorage.removeItem(WIPED);
+  } catch {
+    /* no local storage: then only this page knows */
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -223,7 +277,36 @@ const pack = (r) => ({
   duration: r.duration || 0,
   mode: r.mode || (r.type === 'video' ? 'video' : 'photo'),
   size: r.size || (r.blob ? r.blob.size : 0),
+  original: r.original || null,
 });
+
+// Where files are refused, their bytes are not. Bytes are read together with their row, so only up to a size.
+const FILES = ['blob', 'thumb', 'original'];
+const AS_BYTES_MAX = 40e6;
+let bytesOnly = false; // this browser has refused a file
+
+async function save(rec, ms) {
+  const small = rec.size + (rec.original ? rec.original.size : 0) <= AS_BYTES_MAX;
+  if (!bytesOnly || !small) {
+    try {
+      return await tx('readwrite', (s) => s.put(pack(rec)), ms);
+    } catch (e) {
+      if (!small || !refusesFiles(e)) throw e;
+    }
+  }
+  const row = pack(rec);
+  for (const k of FILES) if (row[k]) row[k] = { bytes: await row[k].arrayBuffer(), type: row[k].type };
+  await tx('readwrite', (s) => s.put(row), ms);
+  if (!bytesOnly) log('storage: files are refused here, keeping bytes instead');
+  bytesOnly = true;
+}
+
+/** A row as the app uses it. */
+function unpack(r) {
+  r.id = r.uid;
+  for (const k of FILES) if (r[k] && !(r[k] instanceof Blob)) r[k] = new Blob([r[k].bytes], { type: r[k].type });
+  return r;
+}
 
 function queueWrite(rec) {
   rec.writing = true;
@@ -239,6 +322,9 @@ function queueWrite(rec) {
 }
 
 async function writeOne(rec) {
+  // Reads have to wait while a film is written. What they show meanwhile is read before.
+  if (rec.type === 'video' && !bytesOnly && state.mode !== 'memory') await list();
+  if (live.get(rec.uid) !== rec && !gone.has(rec.uid)) return; // replaced (the newer version has a write of its own) or removed
   if (gone.has(rec.uid)) {
     gone.delete(rec.uid);
     live.delete(rec.uid);
@@ -249,26 +335,32 @@ async function writeOne(rec) {
     return;
   }
   const t0 = performance.now();
-  const ms = LIMITS.write + Math.round(((rec.size || 0) / 1048576) * LIMITS.writePerMB);
+  const ms = LIMITS.write + Math.round((((rec.size || 0) + (rec.original ? rec.original.size : 0)) / 1048576) * LIMITS.writePerMB);
   try {
-    await tx('readwrite', (s) => s.put(pack(rec)), ms);
+    await save(rec, ms);
     state.lastWriteMs = Math.round(performance.now() - t0);
     state.failures = 0;
     if (state.mode === 'starting') state.mode = 'disk';
     rec.memOnly = false;
-    live.delete(rec.uid);
+    if (live.get(rec.uid) === rec) live.delete(rec.uid);
+    for (const r of live.values()) if (r.memOnly && !r.refused && !r.writing) queueWrite(r); // the disk works: catch up
     if (gone.has(rec.uid)) {
       gone.delete(rec.uid);
       await tx('readwrite', (s) => s.delete(rec.uid), LIMITS.read).catch((e) => log('storage: delete', e));
     }
   } catch (e) {
     rec.memOnly = true;
-    state.failures++;
     log('storage: could not write a capture to disk', e);
-    if (e && e.name === 'QuotaExceededError') {
-      hooks.onNotice('Storage is full. New captures are kept only until the app closes: save or delete some.');
-      toMemory('storage full');
-    } else if ((e && e.timeout) || state.failures >= 2) toMemory(errText(e));
+    const full = !!e && e.name === 'QuotaExceededError';
+    if (full || refusesFiles(e)) {
+      // The disk answers, it only does not take this one. Everything else goes on as before; this one is tried again by retry().
+      const what = 'This ' + (rec.type === 'video' ? 'video' : 'photo');
+      if (!rec.refused) hooks.onNotice((full ? 'Storage is full. ' + what + ' is' : what + ' could not be stored and is') + ' kept only until the app closes: save it now.');
+      rec.refused = true;
+      return;
+    }
+    state.failures++;
+    if ((e && e.timeout) || state.failures >= 2) toMemory(errText(e));
   }
 }
 
@@ -283,14 +375,21 @@ function notifyMemory() {
 
 /**
  * Start the store. Returns at once; the database opens in the background.
- * @param {{onChange?: () => void, onNotice?: (message: string) => void}} h
+ * @param {{onChange?: () => void, onNotice?: (message: string) => void, onClear?: () => void}} h
  */
 export function init(h = {}) {
   hooks = { ...hooks, ...h };
+  try {
+    const time = Math.floor(Number(localStorage.getItem(WIPED)));
+    if (time > 0) wipedTo = stamp(Math.min(time, Date.now()));
+  } catch {
+    /* no local storage */
+  }
   openDb().then(
     () => {
       if (state.mode === 'starting') state.mode = 'disk';
       log('storage: disk ready in ' + state.openMs + ' ms');
+      if (wipedTo) wipe();
       changed();
       sweep().catch((e) => log('storage: sweep', e));
       importLegacy().catch((e) => log('storage: legacy import', e));
@@ -308,6 +407,7 @@ export function add(record, uid) {
   const rec = { ...record, created, uid: uid || makeUid(created) };
   rec.id = rec.uid;
   if (!rec.size && rec.blob) rec.size = rec.blob.size;
+  removed.delete(rec.uid);
   live.set(rec.uid, rec);
   if (state.mode === 'memory') {
     rec.memOnly = true;
@@ -317,63 +417,133 @@ export function add(record, uid) {
   return rec;
 }
 
-/** All captures, newest first. Blobs are handles; their bytes are only read when used. */
-export async function all() {
-  let disk = [];
-  if (state.mode !== 'memory') {
-    try {
-      disk = (await tx('readonly', (s) => s.getAll(), LIMITS.read)) || [];
-      if (state.mode === 'starting') state.mode = 'disk';
-    } catch (e) {
-      log('storage: read', e);
+/**
+ * Put an improved version in the place of a capture: same key, time and position in the gallery.
+ * @param {string} uid  @param {object} changes for example { blob, thumb, w, h, original }
+ * @returns {Promise<object | null>} the new record, or null when the capture is not there any more. Throws an error with the
+ *          code 'unread' when the disk does not say at the moment: then nothing has changed, and it can be tried again
+ */
+export async function replace(uid, changes) {
+  const before = wipes;
+  let old = null;
+  let why = null;
+  try {
+    old = await read(uid);
+  } catch (e) {
+    why = e;
+  }
+  if (removed.has(uid) || wipes !== before) return null; // deleted while the disk was read
+  if (why) throw Object.assign(new Error('The capture could not be read: ' + errText(why)), { code: 'unread' });
+  if (!old) return null;
+  const rec = { ...old, ...changes, uid, id: uid, created: old.created, writing: false, memOnly: false };
+  rec.size = rec.blob ? rec.blob.size : 0;
+  live.set(uid, rec);
+  if (state.mode === 'memory') rec.memOnly = true;
+  else queueWrite(rec);
+  changed();
+  return rec;
+}
+
+/** Read everything on the disk. Once that has begun it may take its time: in a private tab each row carries its files. */
+async function list() {
+  const before = wipes;
+  const ms = patience();
+  let begun = false;
+  listings++;
+  try {
+    const rows = await tx(
+      'readonly',
+      (s, allow) => {
+        s.count().onsuccess = () => {
+          begun = true;
+          allow(LIMITS.list);
+        };
+        return s.getAll();
+      },
+      ms
+    ).finally(() => listings--);
+    if (wipes === before) known = new Map((rows || []).map((r) => [r.uid, unpack(r)]));
+    if (state.mode === 'starting') state.mode = 'disk';
+  } catch (e) {
+    log('storage: read', e);
+    if (!(begun && e && e.timeout) && !justBusy(e)) {
       toMemory(errText(e));
+      return [];
     }
   }
+  return [...known.values()];
+}
+
+/** All captures, newest first. Blobs are handles; their bytes are only read when used. */
+export async function all() {
+  const disk = state.mode === 'memory' ? [] : await list();
   const out = new Map();
   for (const r of disk) {
-    if (gone.has(r.uid)) continue;
-    r.id = r.uid;
-    out.set(r.uid, r);
+    if (!deleted(r.uid)) out.set(r.uid, r);
   }
-  for (const r of live.values()) if (!gone.has(r.uid) && !out.has(r.uid)) out.set(r.uid, r);
+  for (const r of live.values()) if (!gone.has(r.uid)) out.set(r.uid, r); // what is in memory is never older
   return [...out.values()].sort((a, b) => b.created - a.created || (a.uid < b.uid ? 1 : -1));
 }
 
-export async function get(uid) {
+/** A capture as it is now, null when there is none. Throws when the disk does not say. */
+async function read(uid) {
   const mem = live.get(uid);
   if (mem && !gone.has(uid)) return mem;
-  if (state.mode === 'memory' || gone.has(uid)) return null;
+  if (deleted(uid)) return null;
+  const r = await tx('readonly', (s) => s.get(uid), patience(true));
+  if (state.mode === 'memory') recover('answered a read');
+  return r ? unpack(r) : null;
+}
+
+export async function get(uid) {
+  if (state.mode === 'memory' && !live.has(uid)) return null;
   try {
-    const r = await tx('readonly', (s) => s.get(uid), LIMITS.read);
-    if (r) r.id = r.uid;
-    return r || null;
+    return await read(uid);
   } catch (e) {
     log('storage: get', e);
     return null;
   }
 }
 
-export async function del(uid) {
-  const rec = live.get(uid);
-  if (rec) {
-    live.delete(uid);
-    if (rec.writing) gone.add(uid); // removed from disk as soon as its write lands
+/** Remove a capture, or several at once. @param {string | string[]} uids */
+export async function del(uids) {
+  const list = [].concat(uids);
+  let onDisk = false; // something that is only there, so it stays when the disk does not answer
+  for (const uid of list) {
+    removed.add(uid);
+    const rec = live.get(uid);
+    if (!rec) onDisk = true;
+    else {
+      live.delete(uid);
+      if (rec.writing) gone.add(uid); // removed from disk as soon as its write lands
+    }
   }
   if (state.mode !== 'memory') {
     try {
-      await tx('readwrite', (s) => s.delete(uid), LIMITS.read);
+      await tx('readwrite', (s) => list.forEach((uid) => s.delete(uid)), patience(true) + 20 * list.length);
     } catch (e) {
       log('storage: delete', e);
-      if (!rec) throw e;
+      if (onDisk) {
+        for (const uid of list) removed.delete(uid); // still there
+        throw e;
+      }
     }
   }
   changed();
 }
 
 export async function clear() {
+  wipes++;
   for (const rec of live.values()) if (rec.writing) gone.add(rec.uid);
   live.clear();
-  if (state.mode !== 'memory') await tx('readwrite', (s) => s.clear(), LIMITS.read);
+  known.clear();
+  hooks.onClear();
+  if (state.mode === 'memory') {
+    const now = Date.now();
+    wipedTo = stamp(now);
+    note(now);
+    retry();
+  } else await tx('readwrite', (s) => s.clear(), patience(true));
   changed();
 }
 
@@ -386,9 +556,12 @@ export async function count() {
   if (state.mode === 'memory') return mem();
   try {
     // Keys, not a plain count: a capture can briefly be both in memory and on disk, and counts once.
-    const keys = (await tx('readonly', (s) => s.getAllKeys(), LIMITS.read)) || [];
+    const keys = await tx('readonly', (s) => s.getAllKeys(), patience()).catch((e) => {
+      if (!justBusy(e)) throw e;
+      return [...known.keys()];
+    });
     const seen = new Set();
-    for (const k of keys) if (!gone.has(k)) seen.add(k);
+    for (const k of keys) if (!deleted(k)) seen.add(k);
     for (const r of live.values()) if (!gone.has(r.uid)) seen.add(r.uid);
     return seen.size;
   } catch (e) {
@@ -414,15 +587,14 @@ export async function latest() {
         };
         return box;
       },
-      LIMITS.read
+      patience()
     );
-    if (r && !gone.has(r.uid) && (!best || r.uid > best.uid)) {
-      r.id = r.uid;
-      best = r;
+    if (r && !deleted(r.uid) && (!best || r.uid > best.uid)) {
+      best = unpack(r);
     }
   } catch (e) {
     log('storage: latest', e);
-    toMemory(errText(e));
+    if (!justBusy(e)) toMemory(errText(e));
   }
   return best;
 }
@@ -462,7 +634,7 @@ export async function sweep(now = Date.now()) {
 
 /** Try the disk again (called when the app returns to the foreground and when the gallery opens). */
 export function retry() {
-  if (state.mode !== 'memory') return;
+  if (state.mode !== 'memory' && !behind()) return;
   tx('readonly', (s) => s.count(), LIMITS.read).then(
     () => recover('answered on retry'),
     () => {}

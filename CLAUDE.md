@@ -12,7 +12,13 @@ npm run build              # src/ -> assets/, index.html, sw.js, version.json, s
 python3 test/make-fixtures.py   # once: test images/clip (needs scikit-image, pillow, qrcode, ffmpeg)
 npm test                   # unit + end-to-end (headless Chrome with a simulated camera), ~12 min
 npm test -- t8 t9          # only some files
+npm run icons              # only after a change of src/icon.svg: draws the PNG sizes with the installed Chrome
+node test/webkit.mjs       # the app in WebKit (one-time download, see the file); not part of npm test
+node test/bench.mjs        # before/after measurements of built copies of the app; see the file
 ```
+
+Most test files take names of parts as arguments (first lines of each file), so two halves can run at the
+same time with another `TEST_PORT`. `t9` rebuilds the tree: never next to another run in the same folder.
 
 **Pushing to `main` deploys.** The generated files are committed, so always run `npm run build`
 before committing a source change, and commit the result. A rebuild of an unchanged tree is
@@ -34,18 +40,28 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 | Path | What it is |
 | --- | --- |
 | `src/main.js` | Orchestration: modes, controls, capture, sessions, lifecycle, updates |
-| `src/camera.js` | getUserMedia wrapper: serialized queue, zoom/torch/white-balance, time-boxed calls |
+| `src/boot.js` | Asks for the camera while the app is still loading (only if the last start got it without a question) |
+| `src/camera.js` | getUserMedia wrapper: serialized queue, change of the running camera, zoom/torch/white-balance, time-boxed calls |
+| `src/request.js`, `src/freeze.js` | What to ask the camera for in every mode, notes about this phone's camera; the last picture, shown while the camera switches |
+| `src/engine.js`, `src/photo/` | Photo engine. Page side: takes frames, decides when the engine is trusted, restarts it. Worker (WebGL2): `burst.js` align and merge, `finish.js` noise, tone, sharpening, `exif.js` capture date |
 | `src/store.js` | Temporary gallery: memory-first, written to IndexedDB behind the scenes |
-| `src/gallery.js`, `src/settingsui.js`, `src/dom.js` | Gallery/viewer, settings sheet, small UI helpers |
+| `src/gallery.js`, `src/viewstage.js` | Gallery and viewer; the picture in the viewer (pinch, pan, double tap, swipe, pull to close) |
+| `src/settingsui.js`, `src/health.js`, `src/dom.js` | Settings sheet, numbers for the diagnostics, small UI helpers and layers (focus, inert, Escape) |
 | `src/frame.js` | Grab/crop/mirror, colour filters as matrices, thumbnails |
-| `src/rec.js` | MediaRecorder wrapper, microphone, canvas feed for front-camera video |
-| `src/mp4.js`, `src/lapse.js` | WebCodecs + mp4-muxer; time-lapse and slo-mo |
-| `src/seg.js` | Person segmentation (TFLite WASM + MediaPipe model), Portrait still, live blur |
-| `src/night.js`, `src/pano.js`, `src/motion.js` | Frame stacking, sweep panorama, shift estimation |
-| `src/qr.js`, `src/level.js`, `src/sysstill.js` | QR scanner, level, experimental system still path |
+| `src/rec.js`, `src/paint.js` | MediaRecorder wrapper, microphone, canvas feed; front-camera picture via WebGL (2D as a fallback) |
+| `src/tidy.js`, `src/rescue.js` | New header for finished recordings (nothing is re-encoded); pieces of a running recording on the disk, brought back after a crash |
+| `src/mp4.js`, `src/mp4io.js`, `src/codec.js`, `src/lapse.js` | Own MP4 writer and reader, WebCodecs helpers (self test kept under `cam.h264`); time-lapse and slo-mo |
+| `src/enhance.js`, `src/enhanceui.js`, `src/video/` | Enhance for finished videos: the job, the row in the viewer, noise filter, camera path, tone |
+| `src/live/` | Live background blur: outline of people in a worker (TFLite WASM + MediaPipe model), picture by WebGL2 (2D as a fallback) |
+| `src/subject/`, `src/seg.js` | Portrait of anything in a worker (network as WebGL2 shaders, what stays sharp, lens blur, the tap); the older effect, people only, for iOS 16 and after a failure |
+| `src/night.js`, `src/pano.js`, `src/motion.js` | Older Night (without the photo engine), sweep panorama, shift estimation |
+| `src/qr.js`, `src/qr-worker.js`, `src/dark.js` | One small look at the picture a second, in a worker: QR codes and brightness; when to offer Night |
+| `src/level.js`, `src/sysstill.js` | Level, experimental system still path |
 | `src/sw.js` | Service worker template (filled in by the build) |
+| `src/manifest.json`, `src/icon.svg`, `src/icon-*.png`, `icons.mjs` | Web app manifest (addresses count from `assets/`), icon and its sizes |
 | `src/app.css`, `src/index.html` | Styles (glass theme, then the wide-screen layout, at the end of the file) and page template |
-| `vendor/`, `src/vendor/` | TFLite WASM runtime and the segmentation model (checksummed) |
+| `vendor/`, `src/vendor/` | TFLite WASM runtime, the person model and the outline network (checksummed) |
+| `tools/pack-subject.mjs` | Makes `vendor/models/subject.bin` from Google's file |
 | `test/` | Tests; `mock-camera.js` is the simulated iPhone camera |
 
 ## Rules that must not be broken
@@ -81,6 +97,9 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 **Performance and style**
 - `backdrop-filter` only on small elements floating over the live picture.
 - Honour `prefers-reduced-motion` and `prefers-reduced-transparency`.
+- A new sheet goes into `LAYERS` in `src/dom.js`; a new large file into `vendorFiles` in `build.mjs`.
+- The limits in `noiseLevels()` (`src/photo/burst.js`) stay above one rounding step of the camera, or
+  frames are left out unnoticed.
 
 ## What iOS allows (checked against WebKit `safari-7624-branch`)
 
@@ -91,7 +110,16 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 - Formats are de-duplicated per frame size, so 30 fps is the usual maximum (sometimes 60); no 120/240.
 - `MediaRecorder` writes fragmented MP4; its first data arrives about two seconds in (hence
   `STALL_MS`). Front-camera recordings can come out sideways (WebKit bug 323550), so front video is
-  recorded from a canvas.
+  recorded from a canvas. The recorder should start inside the tap (bug 325916), so the microphone is
+  open as long as Video or Cinematic is on the screen.
+- Only `texImage2D` from a `<video>` or a `VideoFrame` stays on the graphics processor. Drawing in the
+  background, or after memory ran out, is dropped **without an error**: every result is checked before it
+  replaces anything (size in the file, a number drawn last, comparison with the plain picture).
+- `canvas.toBlob` holds up the page; encoding belongs in a worker (`OffscreenCanvas`, iOS 17).
+- The front camera at 4032x3024 can take the page down (bug 321307); see `cam.front.risky` in `request.js`.
+- A camera that was off for more than a minute is only reopened without a question inside a finished tap.
+- Private tabs refuse Blobs in IndexedDB; `store.js` keeps bytes there. Never store a Blob made of slices.
+- iOS 16.2 to 16.7 have no Save Image in the share sheet for photos (bug 255641).
 - `ctx.filter` is off; filters are colour matrices. `BarcodeDetector` is off; jsQR is used.
 - In-memory blobs are backed by mapped files in the network process, so long recordings do not pile
   up in RAM.
@@ -101,7 +129,7 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 
 ## Tests
 
-`test/t1`-`t10` drive the built app in headless Chrome against `test/mock-camera.js`:
+`test/t1`-`t22` drive the built app in headless Chrome against `test/mock-camera.js`:
 
 | File | Covers |
 | --- | --- |
@@ -115,6 +143,18 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 | `t8` | Storage that hangs, is slow or drops; slow developing; instant stop; legacy import |
 | `t9` | Offline start and use, switching to a new build (rebuilds the tree, then restores it) |
 | `t10` | Wide-screen layout (desktop), and that phones do not get it |
+| `t11` | Photo engine inside the app: tap, series, switching, engine that dies, memory, trust |
+| `t12` | Gallery and viewer: gestures, keys, new versions of a capture, several at once, share sheet cases, focus |
+| `t13` | Enhance: camera path, noisy clips with known truth, lost encoder or graphics context, the row in the viewer |
+| `t14` | Photo engine alone: right pictures, noise, moving things, every way it can fail, memory |
+| `t15` | Camera: mode change without reopening, early request, camera that hangs, front camera, pinch, battery, system photos |
+| `t16` | QR codes in the worker, the banner, the offer of Night |
+| `t17` | MP4 writer, tidying, starting, cancelling and leaving a recording, front camera |
+| `t18` | Pano with a camera that turns in a hand |
+| `t19` | Recordings that survive a crash (the page is really killed) |
+| `t20` | Live background blur |
+| `t21` | Portrait of anything: choice of subject, tap, live preview, failures, 12 MP |
+| `t22` | Settings sheet, names for screen readers, touch areas, diagnostics, icon and manifest |
 
 Add a check for every behaviour you change, and prove a new test can fail before trusting it.
 Passing here means the logic is right in Chrome; it does not prove iPhone behaviour.
@@ -126,9 +166,11 @@ Passing here means the logic is right in Chrome; it does not prove iPhone behavi
 - 2.1: memory-first store, background developing, time limits, update prompt.
 - 2.2: glass theme (styles only).
 - 2.3: offline (service worker).
+- 2.4: photo engine (merged frames), Portrait of anything, Enhance for videos, rescue of cut-off
+  recordings, camera that keeps running between the modes, viewer gestures, icon.
 
 ## Ideas discussed, not built
 
 Private vault (passcode + encryption at rest), stamp camera (date/time/GPS/logo burned in),
 document scanner to PDF, ID photo with background swap, teleprompter with pause/resume,
-save-all and small export, Home Screen icon, long exposure, ultra-wide distortion correction.
+small export, long exposure, ultra-wide distortion correction.

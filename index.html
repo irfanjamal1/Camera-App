@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <!-- Only this site's own files may load; requests to any other site are blocked. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -15,11 +15,14 @@
 <meta name="format-detection" content="telephone=no">
 <meta name="robots" content="noindex">
 <title>Camera</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="assets/app-fe9769af80.css">
-<script type="module" src="assets/app-XFLRSW6W.js"></script>
+<script src="assets/boot-9d3659590d.js"></script>
+<link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192-35d060219d.png">
+<link rel="apple-touch-icon" sizes="180x180" href="assets/icon-180-ad83f54242.png">
+<link rel="manifest" href="assets/app-89c7a1e883.webmanifest">
+<link rel="stylesheet" href="assets/app-4c1aca207e.css">
+<script type="module" src="assets/app-K5BIY6T3.js"></script>
 </head>
-<body data-build="2.3.0 (2026-12-22 11:46 UTC)" data-rev="6cf8685aa247">
+<body data-build="2.4.0 (2026-12-22 19:48 UTC)" data-rev="f4ccabd68fe6">
 
 <div id="app" class="app">
   <header id="top" class="top" aria-label="Camera controls"></header>
@@ -28,6 +31,7 @@
     <div id="finder" class="finder">
       <video id="v" playsinline muted autoplay disablepictureinpicture></video>
       <canvas id="fx" class="fx" hidden></canvas>
+      <canvas id="freeze" class="fx" hidden></canvas>
       <div id="gridlines" class="gridlines" hidden><i></i><i></i><i></i><i></i></div>
       <div id="level" class="level" hidden><i class="ref"></i><i class="bar"></i></div>
       <div id="shade" class="shade"></div>
@@ -40,6 +44,7 @@
         <button id="qropen" class="pill small">Open</button>
         <button id="qrcopy" class="pill small">Copy</button>
       </div>
+      <button id="offer" class="offer" hidden aria-label="Night mode, for dark scenes">Night</button>
       <div id="panobar" class="panobar" hidden>
         <canvas id="panoprev" width="600" height="96"></canvas>
         <div id="panoline" class="panoline"></div>
@@ -63,7 +68,7 @@
   </section>
 </div>
 
-<div id="start" class="start" hidden>
+<div id="start" class="start" hidden tabindex="-1">
   <h1>Camera</h1>
   <p id="startmsg"></p>
   <button id="startbtn" class="pill big">Enable camera</button>
@@ -71,21 +76,30 @@
 
 <button id="update" class="update" hidden>Update ready &middot; tap to reload</button>
 <div id="screenflash" class="screenflash" hidden></div>
-<div id="toast" class="toast" hidden role="status"></div>
+<div id="toast" class="toast" hidden aria-hidden="true"></div>
+<div id="say" class="unseen" role="status"></div>
 
-<section id="gallery" class="sheet" hidden aria-label="Gallery">
+<!-- Sheets and the dialog: dom.js moves the focus, makes what lies below inert, and lets Escape press the button with data-close. -->
+<section id="gallery" class="sheet" hidden role="dialog" aria-label="Gallery" tabindex="-1">
   <header class="sheethead">
-    <button id="galclose" class="pill">Close</button>
+    <span><button id="galclose" class="pill" data-close>Close</button><button id="galcancel" class="pill" data-close hidden>Cancel</button></span>
     <h2 id="galtitle">Gallery</h2>
-    <button id="galclear" class="pill danger">Clear all</button>
+    <span><button id="galselect" class="pill">Select</button><button id="galall" class="pill" hidden>All</button></span>
   </header>
   <div id="galgrid" class="galgrid"></div>
-  <p id="galnote" class="note">Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.</p>
+  <footer id="galfoot" class="galfoot">
+    <p id="galnote" class="note">Kept only on this device, inside this app. Captures you have not saved to Photos are removed after 24 hours.</p>
+    <button id="galclear" class="pill small danger">Clear all</button>
+  </footer>
+  <footer id="galpick" class="sheetfoot" hidden>
+    <button id="galdel" class="pill danger">Delete</button>
+    <button id="galsave" class="pill primary">Save</button>
+  </footer>
 </section>
 
-<section id="viewer" class="sheet" hidden aria-label="Viewer">
+<section id="viewer" class="sheet" hidden role="dialog" aria-label="Viewer" tabindex="-1">
   <header class="sheethead">
-    <button id="viewback" class="pill">Back</button>
+    <button id="viewback" class="pill" data-close>Back</button>
     <span id="viewinfo" class="viewinfo"></span>
     <span class="navs"><button id="viewprev" class="pill" aria-label="Newer">&lsaquo;</button><button id="viewnext" class="pill" aria-label="Older">&rsaquo;</button></span>
   </header>
@@ -96,20 +110,20 @@
   </footer>
 </section>
 
-<section id="settings" class="sheet" hidden aria-label="Settings">
+<section id="settings" class="sheet" hidden role="dialog" aria-label="Settings" tabindex="-1">
   <header class="sheethead">
     <span></span>
     <h2>Settings</h2>
-    <button id="setclose" class="pill primary">Done</button>
+    <button id="setclose" class="pill primary" data-close>Done</button>
   </header>
   <div id="setbody" class="setbody"></div>
 </section>
 
-<div id="dialog" class="dialog" hidden role="dialog" aria-modal="true">
+<div id="dialog" class="dialog" hidden role="alertdialog" aria-labelledby="dialogmsg" tabindex="-1">
   <div class="dialogbox">
     <p id="dialogmsg"></p>
     <div class="dialogbtns">
-      <button id="dialogno" class="pill">Cancel</button>
+      <button id="dialogno" class="pill" data-close>Cancel</button>
       <button id="dialogyes" class="pill primary">OK</button>
     </div>
   </div>

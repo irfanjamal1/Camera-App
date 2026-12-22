@@ -97,7 +97,11 @@ export function videoProbe(page, id, points = []) {
       const c = document.createElement('canvas');
       c.width = v.videoWidth; c.height = v.videoHeight;
       const ctx = c.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(v, 0, 0);
+      for (let i = 0; i < 60; i++) { // "seeked" can come a moment before there is a picture to draw
+        ctx.drawImage(v, 0, 0);
+        if (ctx.getImageData(0, 0, 1, 1).data[3]) break;
+        await new Promise((res) => setTimeout(res, 50));
+      }
       const px = points.map(([x, y]) => Array.from(ctx.getImageData(Math.round(x * (c.width - 1)), Math.round(y * (c.height - 1)), 1, 1).data.slice(0, 3)));
       const hasAudio = !!(v.webkitAudioDecodedByteCount || (v.audioTracks && v.audioTracks.length) || v.mozHasAudio);
       const out = { w: v.videoWidth, h: v.videoHeight, duration, px, hasAudio, size: rec.blob.size, type: rec.blob.type };
@@ -148,6 +152,54 @@ export async function dump(page, id, file) {
 }
 
 /** Sharpness (mean absolute Laplacian) and mean/std of luma in a relative rectangle of a stored image. */
+/** How far two captures of the same scene are apart in one place (levels, on a quarter of the size: grain does not count). */
+export function patchGap(page, a, b, rect) {
+  return page.evaluate(
+    async ([ids, rect]) => {
+      const [p, q] = await Promise.all(ids.map(async (id) => {
+        const bmp = await createImageBitmap((await window.__cam.store.get(id)).blob);
+        const c = document.createElement('canvas');
+        c.width = Math.round((rect[2] * bmp.width) / 4); c.height = Math.round((rect[3] * bmp.height) / 4);
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bmp, rect[0] * bmp.width, rect[1] * bmp.height, rect[2] * bmp.width, rect[3] * bmp.height, 0, 0, c.width, c.height);
+        return ctx.getImageData(0, 0, c.width, c.height).data;
+      }));
+      let sum = 0;
+      for (let i = 0; i < p.length; i += 4) sum += Math.abs(p[i] - q[i]) + Math.abs(p[i + 1] - q[i + 1]) + Math.abs(p[i + 2] - q[i + 2]);
+      return sum / (p.length * 0.75);
+    },
+    [[a, b], rect]
+  );
+}
+
+/** Puts a picture before the camera and waits until the viewfinder shows it. */
+export function scene(page, name) {
+  return page.evaluate(async (url) => {
+    const { __mock: mock } = window;
+    mock.image = url ? await mock.loadImage(url) : null;
+    const v = document.getElementById('v');
+    const from = mock.current.st.frame;
+    while (mock.current.st.frame < from + 2) await new Promise((r) => setTimeout(r, 20));
+    // Counting frames is not enough on a busy computer: compare what the viewfinder shows with what the camera draws.
+    const look = (from) => {
+      const x = Object.assign(document.createElement('canvas'), { width: 96, height: 128 }).getContext('2d', { willReadFrequently: true });
+      x.drawImage(from, 0, 0, 96, 128);
+      const d = x.getImageData(0, 0, 96, 128).data;
+      const cells = new Array(48).fill(0); // means of 6 x 8 fields: a video and a canvas are not made smaller in the same way
+      for (let i = 0; i < 96 * 128; i++) cells[Math.floor(i / 1536) * 6 + Math.floor((i % 96) / 16)] += (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 768;
+      return cells;
+    };
+    for (let i = 0; ; i++) {
+      const [a, b] = [look(v), look(mock.current.canvas)];
+      const off = a.reduce((sum, x, k) => sum + Math.abs(x - b[k]), 0) / a.length;
+      if (off < 5) return;
+      if (i > 160) throw new Error('the viewfinder does not show ' + url + ' (off by ' + off.toFixed(1) + ')');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }, name && '/fx/' + name);
+}
+
 export function patchStats(page, id, rect) {
   return page.evaluate(
     async ([id, rect]) => {
@@ -167,7 +219,12 @@ export function patchStats(page, id, rect) {
       let v = 0, lap = 0, n = 0;
       for (let j = 0; j < g.length; j++) v += (g[j] - mean) ** 2;
       for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const k = y * w + x; lap += Math.abs(4 * g[k] - g[k - 1] - g[k + 1] - g[k - w] - g[k + w]); n++; }
-      return { mean, std: Math.sqrt(v / g.length), sharp: lap / n, w: bmp.width, h: bmp.height };
+      // The same on a picture of a quarter of the size: how sharp the scene is, without the grain.
+      const cw = Math.floor(w / 4), ch = Math.floor(h / 4), q = new Float32Array(cw * ch);
+      for (let y = 0; y < ch * 4; y++) for (let x = 0; x < cw * 4; x++) q[(y >> 2) * cw + (x >> 2)] += g[y * w + x] / 16;
+      let coarse = 0, m = 0;
+      for (let y = 1; y < ch - 1; y++) for (let x = 1; x < cw - 1; x++) { const k = y * cw + x; coarse += Math.abs(4 * q[k] - q[k - 1] - q[k + 1] - q[k - cw] - q[k + cw]); m++; }
+      return { mean, std: Math.sqrt(v / g.length), sharp: lap / n, coarse: coarse / m, w: bmp.width, h: bmp.height };
     },
     [id, rect]
   );

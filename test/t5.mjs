@@ -46,8 +46,8 @@ try {
   check('viewer opens with the newest item (the video)', await page.locator('#viewstage video').isVisible());
   check('viewer shows size and date', /\d+\u00d7\d+/.test(await page.locator('#viewinfo').textContent()), await page.locator('#viewinfo').textContent());
   await page.locator('#viewnext').tap();
-  await page.locator('#viewstage img').waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
-  check('next shows a photo', await page.locator('#viewstage img').isVisible());
+  await page.locator('#viewstage .on img').waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+  check('next shows a photo', await page.locator('#viewstage .on img').isVisible());
   await page.screenshot({ path: 'shot-viewer.png' });
   // save -> share sheet with a correctly named JPEG
   await page.locator('#viewsave').tap();
@@ -91,7 +91,7 @@ try {
 
   console.log('T19 settings, lens picker, persistence');
   await ctl(page, 'settings').tap();
-  await page.waitForFunction(() => !document.getElementById('settings').hidden && document.querySelectorAll('#setbody .row').length > 8);
+  await page.waitForFunction(() => !document.getElementById('settings').hidden && document.querySelectorAll('#setbody select option').length > 1); // the lenses are listed a moment after the sheet has opened
   await page.screenshot({ path: 'shot-settings.png', fullPage: false });
   const lensOpts = await page.locator('#setbody select option').allTextContents();
   check('lens picker lists the cameras', lensOpts.join('|') === 'Automatic|Front Camera|Back Triple Camera|Back Ultra Wide Camera|Back Camera', lensOpts.join('|'));

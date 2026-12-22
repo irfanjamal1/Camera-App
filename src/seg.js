@@ -1,130 +1,25 @@
-// On-device subject segmentation and background blur (Portrait photos, Cinematic video).
-//
-// The model (MediaPipe Selfie Segmentation, Apache-2.0) runs in WebAssembly on the phone's CPU via a
-// TensorFlow Lite build. Frames never leave the device: the runtime and the model are served from
-// this site and the page's Content-Security-Policy forbids any other network destination.
+// The older portrait effect: knows people only and runs on the page. Used where the portrait worker (src/subject)
+// cannot: iOS 16 and older, or after it has failed.
 
-import { makeCanvas, freeCanvas, clamp, log, pause } from './util.js';
+import { makeCanvas, freeCanvas, clamp, pause, withTimeout } from './util.js';
 import { boxBlurRGBA } from './frame.js';
-import checksums from './checksums.js';
-
-// Minimal module using a SIMD opcode; validates only where WebAssembly SIMD exists.
-const SIMD_PROBE = new Uint8Array([
-  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
-]);
-
-function simdSupported() {
-  try {
-    return typeof WebAssembly === 'object' && WebAssembly.validate(SIMD_PROBE);
-  } catch {
-    return false;
-  }
-}
+import { personMask } from './live/masks.js';
 
 export const segmentationSupported = () =>
   typeof WebAssembly === 'object' && typeof WebAssembly.instantiate === 'function';
 
-const asset = (path) => new URL(path, document.baseURI).href;
+const SMALL = 256; // what the person model wants
 
-// SHA-256 of each downloadable component, fixed when the app was built (see build.mjs).
-const EXPECTED = checksums;
-
-async function sha256Hex(buffer) {
-  const digest = await crypto.subtle.digest('SHA-256', buffer);
-  let hex = '';
-  for (const b of new Uint8Array(digest)) hex += b.toString(16).padStart(2, '0');
-  return hex;
-}
-
-/** Download one of the app's own binary components and verify it before it is used. */
-async function fetchBytes(path) {
-  const res = await fetch(asset(path), { credentials: 'omit', redirect: 'error' });
-  if (!res.ok) throw new Error('Could not load ' + path + ' (' + res.status + ')');
-  const buffer = await res.arrayBuffer();
-  const want = EXPECTED[path];
-  if (!want) throw new Error('No checksum is known for ' + path);
-  if (!(typeof crypto === 'object' && crypto.subtle)) throw new Error('This browser cannot verify downloads (HTTPS is required)');
-  if ((await sha256Hex(buffer)) !== want) throw new Error('A downloaded component did not match its checksum: ' + path);
-  return buffer;
-}
-
-let loading = null;
-/** Load the model once; resolves to a Segmenter. */
-export function loadSegmenter() {
-  if (!loading) {
-    loading = Segmenter.create().catch((e) => {
-      loading = null;
-      throw e;
-    });
-  }
-  return loading;
-}
-
-class Segmenter {
-  static async create() {
-    const simd = simdSupported();
-    const [wasmBinary, model, glue] = await Promise.all([
-      fetchBytes(simd ? 'vendor/tflite/tflite-simd.wasm' : 'vendor/tflite/tflite.wasm'),
-      fetchBytes('vendor/models/selfie_segmentation.tflite'),
-      simd ? import('./vendor/tflite-simd.js') : import('./vendor/tflite.js'),
-    ]);
-    const tfl = await glue.default({ wasmBinary, print: () => {}, printErr: () => {} });
-    tfl.HEAPU8.set(new Uint8Array(model), tfl._getModelBufferMemoryOffset());
-    const rc = tfl._loadModel(model.byteLength);
-    if (rc !== 0) throw new Error('Segmentation model failed to load (' + rc + ')');
-    const s = new Segmenter();
-    s.tfl = tfl;
-    s.simd = simd;
-    s.iw = tfl._getInputWidth();
-    s.ih = tfl._getInputHeight();
-    s.ow = tfl._getOutputWidth();
-    s.oh = tfl._getOutputHeight();
-    s.oc = tfl._getOutputChannelCount();
-    if (tfl._getInputChannelCount() !== 3 || s.iw < 16 || s.ow < 16) throw new Error('Unexpected model shape');
-    s.inOff = tfl._getInputMemoryOffset() >> 2;
-    s.outOff = tfl._getOutputMemoryOffset() >> 2;
-    s.canvas = makeCanvas(s.iw, s.ih);
-    s.ctx = s.canvas.getContext('2d', { willReadFrequently: true, alpha: false });
-    s.ctx.imageSmoothingQuality = 'medium';
-    s.out = new Float32Array(s.ow * s.oh);
-    log('segmenter ready', { simd, input: s.iw + 'x' + s.ih, output: s.ow + 'x' + s.oh + 'x' + s.oc });
-    return s;
-  }
-
-  /**
-   * Segment a region of a source. Returns a Float32Array (ow*oh) of subject probability 0..1.
-   * The returned array is reused by the next call.
-   */
-  run(source, sx, sy, sw, sh) {
-    const { ctx, iw, ih, tfl } = this;
-    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, iw, ih);
-    const d = ctx.getImageData(0, 0, iw, ih).data;
-    let heap = tfl.HEAPF32;
-    const k = 1 / 255;
-    for (let i = 0, j = this.inOff, n = d.length; i < n; i += 4, j += 3) {
-      heap[j] = d[i] * k;
-      heap[j + 1] = d[i + 1] * k;
-      heap[j + 2] = d[i + 2] * k;
-    }
-    tfl._runInference();
-    heap = tfl.HEAPF32; // the heap view can be replaced if wasm memory grew
-    const out = this.out;
-    const o = this.outOff;
-    if (this.oc === 1) {
-      for (let i = 0, n = out.length; i < n; i++) out[i] = heap[o + i];
-    } else {
-      // Two-class logits (background, subject): softmax.
-      for (let i = 0, n = out.length; i < n; i++) {
-        const a = heap[o + i * 2];
-        const b = heap[o + i * 2 + 1];
-        const m = Math.max(a, b);
-        const ea = Math.exp(a - m);
-        const eb = Math.exp(b - m);
-        out[i] = eb / (ea + eb);
-      }
-    }
-    return out;
-  }
+/** How sure the person model is for each point of the picture (0..1). */
+async function findPeople(canvas) {
+  const c = makeCanvas(SMALL, SMALL);
+  const x = c.getContext('2d', { willReadFrequently: true, alpha: false });
+  x.imageSmoothingQuality = 'medium';
+  x.drawImage(canvas, 0, 0, SMALL, SMALL);
+  const { data } = x.getImageData(0, 0, SMALL, SMALL);
+  freeCanvas(c);
+  const { mask, w, h } = await withTimeout(personMask(data, SMALL, SMALL), 20000, 'Finding the person');
+  return { mask: Float32Array.from(mask, (v) => v / 255), w, h };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -256,19 +151,21 @@ const blurRadius = (long, strength) => Math.max(2, Math.round(long * (0.006 + 0.
 /**
  * Portrait effect on a finished full-resolution canvas (in place): keeps the subject sharp and
  * blurs everything else.
+ * @param {number[] | null} tap what the user chose, 0..1. This effect knows people only, so with anything else the photo
+ *        is left untouched: the very thing that should stay sharp would be blurred.
  * @returns {Promise<{coverage: number, applied: boolean}>} coverage = fraction of the frame confidently
  *          detected as subject; when it is too small the photo is left untouched (applied = false)
  */
-export async function portraitStill(canvas, strength) {
-  const seg = await loadSegmenter();
+export async function portraitStill(canvas, strength, tap = null) {
   const W = canvas.width;
   const H = canvas.height;
 
-  // 1. Coarse subject mask from the model. Copied, because the live preview shares the model's
-  //    output buffer and gets to run whenever this function yields.
-  const coarse = Float32Array.from(seg.run(canvas, 0, 0, W, H));
+  // 1. Coarse subject mask from the model.
+  const { mask: coarse, w: mw, h: mh } = await findPeople(canvas);
   const coverage = subjectFraction(coarse);
   if (coverage < MIN_SUBJECT) return { coverage, applied: false }; // nobody in frame: leave the photo as it is
+  const cell = (v, n) => Math.min(n - 1, Math.floor(v * n));
+  if (tap && !(coarse[cell(tap[1], mh) * mw + cell(tap[0], mw)] > 0.5)) return { coverage, applied: false };
   await pause();
 
   // 2. Refine against the photo at a working resolution.
@@ -280,7 +177,7 @@ export async function portraitStill(canvas, strength) {
   const gd = gctx.getImageData(0, 0, g.w, g.h).data;
   const I = new Float32Array(g.w * g.h);
   for (let i = 0, j = 0; i < I.length; i++, j += 4) I[i] = (0.299 * gd[j] + 0.587 * gd[j + 1] + 0.114 * gd[j + 2]) / 255;
-  const p = resampleMask(coarse, seg.ow, seg.oh, g.w, g.h);
+  const p = resampleMask(coarse, mw, mh, g.w, g.h);
   const q = guidedFilter(I, p, g.w, g.h, Math.max(4, Math.round(g.w / 60)), 0.0015);
   // Tighten the matte so soft model edges do not leave a see-through fringe.
   for (let i = 0; i < q.length; i++) q[i] = clamp((q[i] - 0.2) / 0.6, 0, 1);
@@ -367,128 +264,4 @@ export async function portraitStill(canvas, strength) {
   freeCanvas(mc);
   freeCanvas(bc);
   return { coverage, applied: true };
-}
-
-/**
- * Live subject-sharp / background-blurred rendering of the camera feed into a canvas.
- * Drives the Portrait preview and is what Cinematic mode records.
- */
-export class LiveBlur {
-  constructor(seg) {
-    this.seg = seg;
-    this.mask = makeCanvas(seg.ow, seg.oh);
-    this.mctx = this.mask.getContext('2d');
-    this.mimg = this.mctx.createImageData(seg.ow, seg.oh);
-    this.ema = null;
-    this.base = makeCanvas(2, 2);
-    this.s1 = makeCanvas(2, 2);
-    this.s2 = makeCanvas(2, 2);
-    this.s3 = makeCanvas(2, 2);
-    this.frame = 0;
-    this.coverage = 0;
-    this.active = false; // a subject is in view, so the blur is being applied
-  }
-
-  reset() {
-    this.ema = null;
-    this.frame = 0;
-  }
-
-  _updateMask(video, crop) {
-    const m = this.seg.run(video, crop.sx, crop.sy, crop.sw, crop.sh);
-    const n = m.length;
-    if (!this.ema) {
-      this.ema = new Float32Array(n);
-      this.ema.set(m);
-    }
-    const ema = this.ema;
-    const d = this.mimg.data;
-    let strong = 0;
-    for (let i = 0, j = 3; i < n; i++, j += 4) {
-      const e = (ema[i] = ema[i] * 0.4 + m[i] * 0.6); // temporal smoothing: steadier edges
-      if (e > 0.6) strong++;
-      d[j] = clamp((e - 0.3) * 2.5, 0, 1) * 255;
-    }
-    this.coverage = strong / n;
-    // Hysteresis so the effect does not flicker when a subject is at the edge of detection.
-    if (this.active) this.active = this.coverage >= MIN_SUBJECT * 0.6;
-    else this.active = this.coverage >= MIN_SUBJECT;
-    this.mctx.putImageData(this.mimg, 0, 0);
-  }
-
-  /**
-   * @param {CanvasRenderingContext2D} ctx destination (canvas must have an alpha channel)
-   * @param {{sx:number, sy:number, sw:number, sh:number}} crop region of the video to show
-   * @param {{mirror?: boolean, strength?: number, segEvery?: number}} o
-   */
-  render(ctx, W, H, video, crop, o = {}) {
-    const size = (c, w, h, alpha) => {
-      w = Math.max(2, Math.round(w));
-      h = Math.max(2, Math.round(h));
-      if (c.width !== w || c.height !== h) {
-        c.width = w;
-        c.height = h;
-      }
-      const x = c.getContext('2d', { alpha: !!alpha });
-      x.imageSmoothingEnabled = true;
-      x.imageSmoothingQuality = 'medium';
-      return x;
-    };
-
-    // Scale the (possibly 12 MP) camera frame down once; everything else works from this copy.
-    const xb = size(this.base, W, H);
-    xb.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
-
-    const segEvery = o.segEvery || 1;
-    if (this.frame % segEvery === 0 || !this.ema) this._updateMask(this.base, { sx: 0, sy: 0, sw: W, sh: H });
-    this.frame++;
-
-    if (!this.active) {
-      // Nobody in view: show the plain picture rather than blurring everything.
-      ctx.save();
-      if (o.mirror) {
-        ctx.translate(W, 0);
-        ctx.scale(-1, 1);
-      }
-      ctx.globalCompositeOperation = 'copy';
-      ctx.drawImage(this.base, 0, 0);
-      ctx.restore();
-      return;
-    }
-
-    // Cheap, smooth blur: shrink in stages, then enlarge in stages.
-    const long = Math.max(W, H);
-    const div = 8 + clamp(o.strength ?? 6, 1, 10) * 2.6;
-    const k1 = Math.max(1, long / 320);
-    const x1 = size(this.s1, W / k1, H / k1);
-    x1.drawImage(this.base, 0, 0, W, H, 0, 0, this.s1.width, this.s1.height);
-    const x2 = size(this.s2, W / div, H / div);
-    x2.drawImage(this.s1, 0, 0, this.s1.width, this.s1.height, 0, 0, this.s2.width, this.s2.height);
-    const x3 = size(this.s3, this.s2.width * 4, this.s2.height * 4);
-    x3.drawImage(this.s2, 0, 0, this.s2.width, this.s2.height, 0, 0, this.s3.width, this.s3.height);
-
-    ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'medium';
-    if (o.mirror) {
-      ctx.translate(W, 0);
-      ctx.scale(-1, 1);
-    }
-    ctx.globalCompositeOperation = 'copy';
-    ctx.drawImage(this.mask, 0, 0, this.mask.width, this.mask.height, 0, 0, W, H);
-    ctx.globalCompositeOperation = 'source-in';
-    ctx.drawImage(this.base, 0, 0);
-    ctx.globalCompositeOperation = 'destination-over';
-    ctx.drawImage(this.s3, 0, 0, this.s3.width, this.s3.height, 0, 0, W, H);
-    ctx.restore();
-  }
-
-  dispose() {
-    freeCanvas(this.mask);
-    freeCanvas(this.base);
-    freeCanvas(this.s1);
-    freeCanvas(this.s2);
-    freeCanvas(this.s3);
-    this.ema = null;
-  }
 }

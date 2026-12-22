@@ -74,6 +74,13 @@ export class Level {
     return true;
   }
 
+  /** Nobody can see it now (true), or somebody can again. This does not make iOS ask for permission again. */
+  rest(on) {
+    if (!this.active) return;
+    if (on) window.removeEventListener('deviceorientation', this.handler);
+    else window.addEventListener('deviceorientation', this.handler); // once more makes no difference
+  }
+
   disable() {
     if (!this.active) return;
     window.removeEventListener('deviceorientation', this.handler);

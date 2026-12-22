@@ -39,7 +39,21 @@
       { kind: 'audioinput', deviceId: 'mic', label: 'iPhone Microphone', groupId: 'g3' },
     ],
     failVideo: null, // set to an Error-like {name, message} to make camera access fail
+    asked: [], // every picture size asked for, by opening a camera ('open') or by changing a running one ('change')
+    openMs: 0, // time from asking for a camera until it delivers
+    tuneMs: 0, // gap in the pictures while a running camera changes its size
+    zoomMs: 15, // time a camera setting takes
+    zoomLagMs: 0, // after that, time until the pictures show the new zoom
+    oldIOS: false, // true = iOS 17: sizes of a running camera must be left alone
+    hang: 0, // this many of the next camera requests never answer (until mock.answer())
+    hung: [],
+    refuseSize: false, // true = changing the size of a running camera is refused
+    deafSize: false, // true = it is confirmed, but the pictures stay as they are
+    hangApply: false, // true = camera settings never answer
   });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** Let the camera requests that hang get their camera after all, or a refusal ({name}). */
+  mock.answer = (refusal) => mock.hung.splice(0).forEach((r) => r(refusal));
 
   const realGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   const ideal = (x, d) => (x == null ? d : typeof x === 'object' ? x.exact ?? x.ideal ?? d : x);
@@ -50,7 +64,7 @@
   }
 
   function drawScene(ctx, W, H, st) {
-    const z = st.zoom;
+    const z = st.view ?? st.zoom; // what the pictures show; the setting can be ahead of it
     ctx.save();
     ctx.fillStyle = '#20242c';
     ctx.fillRect(0, 0, W, H);
@@ -123,6 +137,13 @@
   }
   mock.drawScene = drawScene;
 
+  // The list of iOS Safari. powerEfficient came with iOS 18; pan and tilt do not exist there.
+  navigator.mediaDevices.getSupportedConstraints = () => {
+    const names = ['width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'volume', 'sampleRate', 'sampleSize', 'echoCancellation', 'deviceId', 'groupId', 'displaySurface', 'whiteBalanceMode', 'zoom', 'torch'];
+    if (!mock.oldIOS) names.push('backgroundBlur', 'powerEfficient');
+    return Object.fromEntries(names.map((n) => [n, true]));
+  };
+
   navigator.mediaDevices.getUserMedia = async (c) => {
     mock.gum.push(JSON.parse(JSON.stringify(c)));
     if (!c.video) return realGUM({ audio: true });
@@ -144,47 +165,76 @@
       facing = devId.startsWith('front') ? 'user' : 'environment';
     }
     const front = facing === 'user';
-    const caps = mock.noCaps ? {} : front ? mock.frontCaps : mock.rearCaps;
-    let w = ideal(v.width, 640);
-    let h = ideal(v.height, 480);
-    if (caps.width) {
-      // nearest size the "sensor" supports, keeping the requested shape
-      const k = Math.min(1, caps.width.max / Math.max(w, h), caps.height.max / Math.min(w, h));
-      w = Math.round(w * k);
-      h = Math.round(h * k);
+    mock.asked.push({ how: 'open', facing, width: ideal(v.width), height: ideal(v.height), fps: ideal(v.frameRate), zoom: ideal(v.zoom) });
+    if (mock.hang > 0) {
+      mock.hang--;
+      const refusal = await new Promise((r) => mock.hung.push(r));
+      if (refusal) throw Object.assign(new Error('denied'), refusal);
     }
-    const k = Math.min(1, mock.maxDim / Math.max(w, h));
-    w = Math.round((w * k) / 2) * 2;
-    h = Math.round((h * k) / 2) * 2;
-    let fps = ideal(v.frameRate, 30);
-    if (caps.frameRate) fps = Math.min(fps, caps.frameRate.max);
-    const cw = mock.portrait ? Math.min(w, h) : Math.max(w, h);
-    const ch = mock.portrait ? Math.max(w, h) : Math.min(w, h);
+    if (mock.openMs) await wait(mock.openMs);
+    const caps = mock.noCaps ? {} : front ? mock.frontCaps : mock.rearCaps;
+    /** Size and rate a request gets from this camera. */
+    const fit = (w, h, rate) => {
+      if (caps.width) {
+        // nearest size the "sensor" supports, keeping the requested shape
+        const k = Math.min(1, caps.width.max / Math.max(w, h), caps.height.max / Math.min(w, h));
+        w = Math.round(w * k);
+        h = Math.round(h * k);
+      }
+      const k = Math.min(1, mock.maxDim / Math.max(w, h));
+      w = Math.round((w * k) / 2) * 2;
+      h = Math.round((h * k) / 2) * 2;
+      return {
+        w: mock.portrait ? Math.min(w, h) : Math.max(w, h),
+        h: mock.portrait ? Math.max(w, h) : Math.min(w, h),
+        fps: caps.frameRate ? Math.min(rate, caps.frameRate.max) : rate,
+      };
+    };
+    let asked = { w: ideal(v.width, 640), h: ideal(v.height, 480) };
+    const first = fit(asked.w, asked.h, ideal(v.frameRate, 30));
+    let cw = first.w; // size of the pictures
+    let ch = first.h;
+    let says = { w: cw, h: ch }; // size in getSettings()
 
     const canvas = document.createElement('canvas');
     canvas.width = cw;
     canvas.height = ch;
     const ctx = canvas.getContext('2d', { willReadFrequently: !!mock.noise });
-    const st = { zoom: 1, torch: false, front, t: 0, frame: 0, fps, rand: rng(1234), wb: 'continuous' };
+    const zoom = caps.zoom ? Math.min(caps.zoom.max, Math.max(caps.zoom.min, ideal(v.zoom, 1))) : 1;
+    const st = { zoom, view: zoom, torch: false, front, t: 0, frame: 0, fps: first.fps, rand: rng(1234), wb: 'continuous' };
     const t0 = performance.now();
     let alive = true;
+    let gap = 0; // > 0 while the camera is being reconfigured
+    let timer = 0;
     const draw = () => {
-      if (!alive) return;
+      if (!alive || gap) return;
+      clearTimeout(timer);
+      if (st.view !== st.zoom && performance.now() >= (st.viewAt || 0)) st.view = st.zoom;
       st.frame++;
       st.t = performance.now() - t0;
       if (mock.pan && mock.pan.speed) mock.pan.x = Math.max(0, mock.pan.x + (mock.pan.speed * (1000 / Math.min(st.fps, mock.maxFps))) / 1000);
       drawScene(ctx, cw, ch, st);
-      setTimeout(draw, 1000 / Math.min(st.fps, mock.maxFps));
+      timer = setTimeout(draw, 1000 / Math.min(st.fps, mock.maxFps));
     };
     draw();
-    const stream = canvas.captureStream(Math.min(fps, mock.maxFps));
+    const stream = canvas.captureStream(mock.maxFps); // drawing sets the pace
     const track = stream.getVideoTracks()[0];
     const id = devId || (front ? 'front-1' : 'back-triple');
     track.getCapabilities = () => JSON.parse(JSON.stringify(caps));
-    track.getSettings = () => ({ width: cw, height: ch, frameRate: st.fps, facingMode: facing, deviceId: id, zoom: st.zoom, torch: st.torch, whiteBalanceMode: st.wb });
+    track.getSettings = () => ({ width: says.w, height: says.h, frameRate: st.fps, facingMode: facing, deviceId: id, zoom: st.zoom, torch: st.torch, whiteBalanceMode: st.wb });
     track.applyConstraints = async (cc) => {
       mock.applied.push(JSON.parse(JSON.stringify(cc || {})));
-      await new Promise((r) => setTimeout(r, 15));
+      mock.inFlight = (mock.inFlight || 0) + 1;
+      mock.mostInFlight = Math.max(mock.mostInFlight || 0, mock.inFlight);
+      try {
+        await change(cc);
+      } finally {
+        mock.inFlight--;
+      }
+    };
+    const change = async (cc) => {
+      if (mock.hangApply) await new Promise(() => {});
+      await wait(mock.zoomMs);
       for (const a of (cc && cc.advanced) || []) {
         if ('zoom' in a) {
           if (!caps.zoom || a.zoom < caps.zoom.min - 1e-6 || a.zoom > caps.zoom.max + 1e-6) {
@@ -193,11 +243,30 @@
             throw e;
           }
           st.zoom = a.zoom;
+          st.viewAt = performance.now() + mock.zoomLagMs;
+          if (!mock.zoomLagMs) st.view = a.zoom;
         }
         if ('torch' in a) st.torch = !!a.torch && !!caps.torch;
         if ('whiteBalanceMode' in a) st.wb = a.whiteBalanceMode;
       }
-      if (cc && cc.frameRate != null) st.fps = ideal(cc.frameRate, st.fps);
+      if (!cc || (cc.width == null && cc.height == null && cc.frameRate == null)) return;
+      if (cc.width != null) {
+        mock.asked.push({ how: 'change', facing, width: ideal(cc.width), height: ideal(cc.height), fps: ideal(cc.frameRate), zoom: ideal(cc.zoom) });
+        if (mock.refuseSize) throw Object.assign(new Error('cannot change'), { name: 'OverconstrainedError' });
+        asked = { w: ideal(cc.width, asked.w), h: ideal(cc.height, asked.h) };
+      }
+      const next = fit(asked.w, asked.h, ideal(cc.frameRate, st.fps));
+      st.fps = next.fps;
+      if (next.w === says.w && next.h === says.h) return;
+      says = { w: next.w, h: next.h };
+      if (mock.deafSize) return;
+      gap++; // no pictures while the camera switches to another format
+      await wait(mock.tuneMs);
+      gap--;
+      if (gap || !alive) return;
+      canvas.width = cw = says.w;
+      canvas.height = ch = says.h;
+      draw();
     };
     const realStop = track.stop.bind(track);
     track.stop = () => {

@@ -9,19 +9,23 @@ Live: https://irfanjamal1.github.io/Camera-App/
 
 | Mode | How it works |
 | --- | --- |
-| Photo | Live camera frame (up to 12 MP), JPEG. Flash, timer, 4:3 / 16:9 / 1:1, filters, exposure, burst (hold the shutter), QR codes. |
-| Portrait | On-device person segmentation, then background blur with adjustable depth (ƒ/1.4 – ƒ/16). |
-| Night | Ten frames at a slow frame rate, aligned and merged to cut noise, then brightened. |
+| Photo | Up to 8 frames of the live picture (up to 12 MP) merged into one with less noise, JPEG. Flash, timer, 4:3 / 16:9 / 1:1, filters, exposure, burst (hold the shutter), QR codes. When it stays dark, Night is offered with one tap. |
+| Portrait | Background blur with adjustable depth (ƒ/1.4 – ƒ/16) behind people, animals and things. Tap what should stay sharp. |
+| Night | Ten frames at a slow frame rate, aligned and merged at full size, then brightened. |
 | Pano | Sweep sideways; frames are aligned and stitched strip by strip. |
-| Video | 720p / 1080p / 4K, 24 / 30 / 60 fps where the camera offers them, H.264 or HEVC, light, photo while recording. |
-| Cinematic | Video with the same live background blur as Portrait (720p). |
+| Video | 720p / 1080p / 4K, 24 / 30 / 60 fps where the camera offers them, H.264 or HEVC, light, photo while recording. **Enhance** in the viewer makes a finished video steadier and cleaner; the recording is kept, so you can compare and undo. |
+| Cinematic | Video with live background blur behind people, up to 1080p. |
 | Slo-mo | ½× or ¼× speed. The in-between frames are blended (see Limits). No sound. |
-| Time-lapse | One frame every 0.5 – 5 s, played back at 30 fps. |
+| Time-lapse | One frame every 0.5 – 5 s, played back at 30 fps, without the flicker of a changing exposure. |
 | System | Opens the iOS capture screen and imports the result, so the shot gets the processing of iOS itself. |
 
 Lenses: the zoom buttons (0.5× / 1× / 2× / 3× / 5×) drive the camera's own zoom, and iOS switches
 between the ultra-wide, wide and telephoto lenses by itself. A specific lens can be pinned in Settings.
 Also: grid, level, front-camera mirroring, white-balance lock, JPEG quality, pinch to zoom.
+
+In the viewer: pinch or double tap to zoom, swipe to the next capture, pull down to close. **Select** in
+the gallery saves or deletes several at once. QR codes are read on the device while you frame a photo,
+also light codes on a dark ground; the name of the site is always shown in full.
 
 ## Limits (set by iOS, not by this app)
 
@@ -29,12 +33,17 @@ iOS gives web pages a camera stream and little else, so some things cannot be do
 
 - No tap-to-focus and no hardware exposure, ISO or shutter control. Exposure here is applied to the saved picture.
 - No 120/240 fps capture, so Slo-mo is frame-blended rather than true high-speed footage.
-- Portrait and Cinematic find people (the model is trained on people); depth comes from segmentation, not from a depth sensor.
+- Portrait keeps people, animals, food and things sharp, Cinematic only people. The blur follows an outline, not a depth
+  sensor: what lies in front of the subject, and the ground at its feet, is blurred like the far background.
 - Photos are JPEG at up to 12 MP. No HEIF, ProRAW, 48 MP, Live Photos, HDR video or Action mode.
 - No Spatial photos/video: they need two cameras at once and a web page gets one.
 - Saving to Photos goes through the iOS share sheet (a web app cannot write to the photo library itself).
 
 Use **System** mode when you need the full iOS pipeline for a shot.
+
+What depends on the version of iOS: merged photos, full-size Night and Portrait of anything need iOS 17. On iOS 16 a photo is a
+single frame, Night the older, smaller version, and Portrait works on people only. If the photo engine fails on a phone, the app
+goes on with single frames by itself; **Settings > Enhance photos** turns it off by hand.
 
 ## Storage
 
@@ -49,6 +58,9 @@ so, and they are written out when the disk answers again. The database is opened
 number and never upgraded, because an upgrade waits for every other open tab (that is how 2.0 could
 hang). A schema change gets a new database name instead (`src/store.js`).
 
+While a video is being recorded, its pieces are written to the device as well. If the app is closed or crashes in the middle,
+the next start puts the recording back into the gallery, except for the last seconds.
+
 ## Offline
 
 After one visit with a connection the app starts and runs with none: a service worker (`sw.js`,
@@ -59,7 +71,7 @@ is complete.
 
 Because the app starts from the stored copy, a new build is picked up through `version.json`: the
 app asks the site which build is current, offers "Update ready", downloads the new build in full
-and only then switches to it.
+and only then switches to it. Large files that have not changed are kept, so most updates are small.
 
 ## Privacy and security
 
@@ -72,7 +84,8 @@ and only then switches to it.
   before they are used.
 - The page refuses to run inside a frame. QR text is shown as text; only `http(s)` links can be opened,
   in a new tab with no opener and no referrer.
-- Camera and microphone are stopped when the app goes to the background.
+- Camera and microphone are stopped when the app goes to the background. The microphone is only opened in Video and
+  Cinematic, as soon as the mode is on the screen, so that a recording starts at once.
 
 What this does not cover: the page and this repository are public, anyone with the link can use the
 app (each person only sees their own captures), and it is served from `irfanjamal1.github.io`, which
@@ -84,6 +97,7 @@ other's storage). There is no passcode on the in-app gallery.
 ```
 npm ci
 npm run build   # bundles src/ into assets/ and writes index.html
+npm run icons   # only after a change of src/icon.svg: draws the PNG sizes with the installed Chrome
 ```
 
 `index.html`, `version.json`, `sw.js`, `assets/` and `src/checksums.js` are generated; edit the files in `src/` and rebuild.
@@ -93,6 +107,7 @@ GitHub Pages serves the repository root (`.nojekyll` turns off Jekyll processing
 | --- | --- |
 | `src/` | App source (ES modules), `index.html` template, styles |
 | `src/vendor/`, `vendor/tflite/` | TensorFlow Lite WebAssembly runtime (loader + binaries) |
-| `vendor/models/` | MediaPipe Selfie Segmentation model |
+| `vendor/models/` | MediaPipe models: Selfie Segmentation (people), magic touch (outline of anything) |
+| `tools/` | Makes `vendor/models/subject.bin` from Google's file |
 | `assets/` | Built bundle with content-hashed names |
 | `licenses/`, `THIRD-PARTY-NOTICES.md` | Licences of bundled components |

@@ -203,21 +203,35 @@ export class FrameLoop {
       if (this.on && !this.useRaf && performance.now() - this.lastCb > 450) {
         this.useRaf = true;
         this._arm();
+        this._probe();
       }
     }, 200);
     return this;
   }
 
+  /** After a stall: back to real camera frames once three of them arrive in a row. */
+  _probe(n = 0, at = performance.now()) {
+    this.video.requestVideoFrameCallback(() => {
+      if (!this.on || !this.useRaf) return;
+      const now = performance.now();
+      const count = now - at < 200 ? n + 1 : 1;
+      if (count < 3) return this._probe(count, now);
+      this.useRaf = false;
+      this.lastCb = now;
+      this._arm();
+    });
+  }
+
   _arm() {
     const id = ++this.seq;
-    const cb = (now) => {
+    const cb = (now, about) => {
       if (id !== this.seq || !this.on) return;
       this.lastCb = performance.now();
       const fps = this.useRaf ? this.maxFps || this.fallbackFps : this.maxFps;
       if (!fps || now - this.last >= 1000 / fps - 4) {
         this.last = now;
         try {
-          this.fn(now);
+          this.fn(now, about); // about: what the browser knows of the camera frame; not there on the timer path
         } catch (e) {
           log('frame loop', e);
         }

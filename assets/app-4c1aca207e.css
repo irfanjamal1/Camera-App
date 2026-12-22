@@ -375,20 +375,40 @@ body[data-kind='video'] .shutter i {
   background: var(--red);
 }
 
-body.recording .shutter i,
-body.arming .shutter i {
+body.recording .shutter i {
   width: 30px;
   height: 30px;
   border-radius: 7px;
   background: var(--red);
 }
 
-/* recorder still starting: the stop square pulses until the timer runs */
+/* recorder still starting: the button stays round and pales, a light runs round it; the stop square comes with the first picture */
 body.arming:not(.recording) .shutter i {
-  animation: pulse 0.9s ease-in-out infinite;
+  opacity: 0.45;
 }
 
-body.busy .shutter i {
+body.arming:not(.recording) .shutter::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 3px solid transparent;
+  border-top-color: var(--red);
+  border-radius: 50%;
+  animation: turn 0.9s linear infinite;
+}
+
+@keyframes turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+body.arming:not(.recording) .hud .dot {
+  background: #fff;
+}
+
+body.busy .shutter i,
+body.tapped .shutter i {
   background: #8e8e93;
 }
 
@@ -505,6 +525,27 @@ body.recording .round {
   }
 }
 
+/* Portrait: marks what the user chose to stay sharp */
+.subjring {
+  position: absolute;
+  width: 62px;
+  height: 62px;
+  margin: -31px 0 0 -31px;
+  padding: 0;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: none;
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.6), inset 0 0 3px rgba(0, 0, 0, 0.6);
+  animation: subjring 0.22s ease-out;
+}
+
+@keyframes subjring {
+  from {
+    transform: scale(1.5);
+    opacity: 0;
+  }
+}
+
 .hud,
 .info,
 .hint {
@@ -590,16 +631,59 @@ body.recording .round {
   font-weight: 600;
 }
 
+/* The path of a link is cut when there is no room. The host never is: it tells whose site it is. */
 .qrtext {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  min-width: 0;
   max-width: 46vw;
 }
 
+.qrtext b {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.qrtext span {
+  flex: 0 9999 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .qr .pill {
+  flex: none;
   background: rgba(0, 0, 0, 0.82);
   color: #fff;
+}
+
+/* Offers Night in the dark. Same place as a QR code's text, and gives way to it and to an open tray. */
+.offer {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 0 18px 0 14px;
+  border-radius: 22px;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.offer svg {
+  width: 19px;
+  height: 19px;
+}
+
+.finder:has(.tray:not([hidden])) .offer,
+.finder:has(.qr:not([hidden])) .offer {
+  display: none;
 }
 
 .panobar {
@@ -645,6 +729,10 @@ body.recording .round {
   gap: 6px;
 }
 
+.tray input[type='range'] {
+  max-width: 100%; /* the viewfinder can be narrower than a slider is wide */
+}
+
 .tray .traylabel {
   font-size: 13px;
   font-weight: 600;
@@ -657,7 +745,8 @@ body.recording .round {
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
-  padding: 2px;
+  padding: 5px 2px; /* room for the touch area of the chips, which would be cut off otherwise */
+  margin: -3px 0;
 }
 
 .chip {
@@ -784,6 +873,15 @@ body.recording .update {
   pointer-events: none;
 }
 
+/* there for screen readers only */
+.unseen {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .start {
   position: fixed;
   inset: 0;
@@ -821,6 +919,18 @@ body.recording .update {
   flex-direction: column;
   background: #000;
   padding: var(--st) var(--sr) var(--sb) var(--sl);
+}
+
+/* after a tap nobody has to see where the focus is; dom.js sets the class */
+html:not(.keys) :focus-visible {
+  outline: none;
+}
+
+/* the focus moves into a sheet as a whole first; its controls show it when they get it */
+.sheet:focus,
+.start:focus,
+.dialog:focus {
+  outline: none;
 }
 
 .sheethead {
@@ -900,6 +1010,31 @@ body.recording .update {
   display: block;
 }
 
+/* choosing several: a ring on every tile, a tick on the chosen ones */
+.tile[aria-pressed]::after {
+  content: '';
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 24px;
+  height: 24px;
+  border: 1.5px solid #fff;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.28);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 21px;
+}
+
+.tile[aria-pressed='true']::after {
+  content: '\2713';
+  background: #0a84ff;
+}
+
+.tile[aria-pressed='true'] img {
+  opacity: 0.6;
+}
+
 .tile .badge {
   position: absolute;
   left: 5px;
@@ -926,13 +1061,19 @@ body.recording .update {
   text-align: center;
 }
 
-.note {
+.galfoot {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px 14px;
+}
+
+.note {
+  flex: 1 1 auto;
   margin: 0;
-  padding: 10px 20px 12px;
   color: #8e8e93;
   font-size: 12px;
-  text-align: center;
 }
 
 .viewinfo {
@@ -957,14 +1098,71 @@ body.recording .update {
   font-size: 20px;
 }
 
+/* The picture on show and its neighbours lie side by side on a track; viewstage.js moves the track and the picture. */
 .viewstage {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
+  overflow: hidden;
+  touch-action: none; /* pinch, pan and swipe are ours in here */
+}
+
+.track,
+.slide,
+.pic {
+  position: absolute;
+  inset: 0;
+}
+
+/* --at: 0 is the one on show, -1 and 1 are its neighbours */
+.slide {
+  right: auto;
+  left: calc(var(--at, 0) * (100% + 24px));
+  width: 100%;
+}
+
+.pic {
   display: grid;
   /* a definite cell, so max-height really limits the picture */
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
-  overflow: hidden;
+  transform-origin: 0 0;
+  background: center / contain no-repeat; /* the thumbnail, until the picture can be drawn */
+  background-origin: content-box;
+}
+
+/* a layer of its own only while something moves: at rest the picture is drawn sharp at any zoom, and costs nothing */
+.moving .track,
+.moving .on .pic {
+  will-change: transform;
+}
+
+/* The viewer's backdrop gives way while the picture is pulled down, and shows the gallery behind it. */
+#viewer {
+  background: none;
+}
+
+#viewer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(180deg, #16161a, #050506 38%);
+}
+
+#viewer::before,
+#viewer .sheethead,
+#viewer .sheetfoot {
+  transition: opacity 0.22s;
+}
+
+#viewer.pulled::before {
+  opacity: 0.25;
+}
+
+#viewer.pulled .sheethead,
+#viewer.pulled .sheetfoot {
+  opacity: 0;
 }
 
 .viewstage img,
@@ -1100,6 +1298,62 @@ select {
   word-break: break-word;
   -webkit-user-select: text;
   user-select: text;
+}
+
+/* ---------- touch areas ---------- */
+
+/* A finger needs about 44 px. Small controls keep their look and get an empty box around them that takes the tap. */
+.ctl,
+.chip,
+.zchip,
+.seg button,
+.mode,
+.setbody .pill,
+.qr .pill,
+.galfoot .pill {
+  position: relative;
+}
+
+.ctl::after,
+.chip::after,
+.zchip::after,
+.seg button::after,
+.mode::after,
+.setbody .pill::after,
+.qr .pill::after,
+.galfoot .pill::after,
+.switch::before {
+  content: '';
+  position: absolute;
+  inset: -5px -1px;
+}
+
+.zchip::after {
+  inset: -4px;
+}
+
+.seg button::after {
+  inset: -8px 0;
+}
+
+.setbody .pill::after,
+.switch::before {
+  inset: -8px -6px;
+}
+
+/* The strip scrolls sideways and cuts off what is taller than itself, so it is 5 px larger on both sides than its place. */
+.modes {
+  padding-block: 5px;
+  margin-block: -5px;
+}
+
+.mode::after {
+  inset: -7px 0;
+}
+
+.qr .pill::after,
+.galfoot .pill::after {
+  inset: -7px -4px;
 }
 
 /* ---------- dialog ---------- */
@@ -1248,6 +1502,7 @@ select {
 .hud,
 .info,
 .hint,
+.offer,
 .tray {
   background: var(--g-dim);
   border: 0.5px solid var(--g-edge);
@@ -1361,12 +1616,12 @@ select {
 }
 
 body[data-kind='video'] .shutter i,
-body.recording .shutter i,
-body.arming .shutter i {
+body.recording .shutter i {
   background: linear-gradient(180deg, #ff5a50, #f0352b);
 }
 
-body.busy .shutter i {
+body.busy .shutter i,
+body.tapped .shutter i {
   background: linear-gradient(180deg, #a2a2a8, #85858b);
 }
 
@@ -1424,6 +1679,10 @@ body.busy .shutter i {
 .qr {
   border: 0.5px solid rgba(255, 255, 255, 0.5);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), var(--g-drop);
+}
+
+.qr,
+.offer {
   animation: float-in 0.42s var(--ease) both;
 }
 
@@ -1679,12 +1938,17 @@ select {
   .hud,
   .info,
   .hint,
+  .offer,
   .tray,
   .toast,
   .dialogbox {
     background: #1c1c1e;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
+  }
+
+  #viewer.pulled::before {
+    opacity: 1;
   }
 
   .chip.on {
@@ -1710,6 +1974,7 @@ select {
   .hint,
   .tray,
   .qr,
+  .offer,
   .toast,
   .update,
   .sheet,
@@ -1809,6 +2074,7 @@ select {
     justify-self: end;
     width: 148px;
     max-height: calc(100% - 24px);
+    margin-block: 0;
     flex-direction: column;
     overflow: hidden auto;
     scroll-snap-type: none;
@@ -1829,6 +2095,10 @@ select {
     letter-spacing: 0;
     text-align: left;
     color: rgba(255, 255, 255, 0.7);
+  }
+
+  .mode::after {
+    content: none; /* large enough here */
   }
 
   .mode svg {
@@ -1898,8 +2168,7 @@ select {
     height: 64px;
   }
 
-  body.recording .shutter i,
-  body.arming .shutter i {
+  body.recording .shutter i {
     width: 34px;
     height: 34px;
     border-radius: 9px;
@@ -2006,12 +2275,16 @@ select {
     font-size: 17px;
   }
 
+  .galfoot {
+    padding: 12px 32px 20px;
+  }
+
   .viewinfo {
     font-size: 13px;
   }
 
-  .viewstage {
-    padding: 0 104px;
+  .pic {
+    padding: 0 104px; /* room for the arrows; a zoomed picture may use it all */
   }
 
   .viewstage img,
@@ -2021,6 +2294,7 @@ select {
 
   .navs .pill {
     position: absolute;
+    z-index: 1; /* above the picture when it is zoomed */
     top: 50%;
     width: 52px;
     height: 52px;
@@ -2096,7 +2370,7 @@ select {
   }
 
   .ctl::before {
-    content: attr(aria-label);
+    content: attr(data-name);
     color: rgba(255, 255, 255, 0.62);
     font-weight: 500;
   }
@@ -2165,5 +2439,45 @@ select {
 
   .tile:focus-visible {
     outline-offset: -3px;
+  }
+}
+
+/* =============================================================================================
+   "Enhance" for a video in the viewer: a line above the buttons, or between them where height is short
+   ============================================================================================= */
+
+#viewer .sheetfoot {
+  flex-wrap: wrap;
+}
+
+.enhance {
+  flex: 1 0 100%;
+  order: -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 40px;
+}
+
+.enhance[hidden] {
+  display: none;
+}
+
+.enhance .share {
+  min-width: 116px; /* the words stay in place while the number grows */
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.enhance .seg button {
+  min-height: 34px;
+  padding: 6px 14px;
+}
+
+@media (orientation: landscape) {
+  .enhance {
+    flex: 0 1 auto;
+    order: 0;
   }
 }

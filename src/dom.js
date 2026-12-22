@@ -75,15 +75,28 @@ export function icon(name) {
   return svg;
 }
 
+/** Withdraw the address of a blob, a little later: Chrome can ask for a picture once more right after it was replaced. */
+export const release = (url, ms = 1000) => setTimeout(() => URL.revokeObjectURL(url), ms);
+
 let toastTimer = 0;
 export function toast(message, ms = 2600) {
   const t = $('toast');
   t.textContent = message;
   t.hidden = false;
+  say(message);
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     t.hidden = true;
   }, ms);
+}
+
+let sayTimer = 0;
+/** Have a screen reader say it. The line for that is always there: one that was hidden until now is not read out. */
+function say(message) {
+  const line = $('say');
+  line.textContent = '';
+  clearTimeout(sayTimer);
+  sayTimer = setTimeout(() => (line.textContent = message), 80); // the same words twice are a change as well
 }
 
 let dialogResolve = null;
@@ -103,6 +116,7 @@ export function ask(message, okLabel = 'OK', cancelLabel = 'Cancel', danger = fa
   yes.className = 'pill ' + (danger ? 'danger' : 'primary');
   $('dialogno').textContent = cancelLabel;
   $('dialog').hidden = false;
+  setTimeout(() => focusOn(danger ? $('dialogno') : yes), 0); // Enter must not delete anything by accident
   return new Promise((resolve) => {
     dialogResolve = resolve;
   });
@@ -111,6 +125,76 @@ export function ask(message, okLabel = 'OK', cancelLabel = 'Cancel', danger = fa
 export function initDialog() {
   $('dialogyes').addEventListener('click', () => closeDialog(true));
   $('dialogno').addEventListener('click', () => closeDialog(false));
+  initLayers();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sheets and the dialog lie on top of each other. Whoever opens or closes one only sets `hidden`; this part notices
+// and does the rest: what is below the top one is out of reach for fingers, keys and screen readers, the focus goes
+// into the top one and later back to where it came from, and Escape presses the button that closes it.
+
+const LAYERS = ['gallery', 'viewer', 'settings', 'start', 'dialog']; // from the bottom up
+let layers = []; // the open ones
+const cameFrom = {}; // layer -> what had the focus when it opened
+let byKey = false; // a keyboard was used last: show where the focus is
+
+/** The class is for Safari before 18.4, which does not know focusVisible and would draw a ring after a tap as well. */
+function usesKeys(yes) {
+  byKey = yes;
+  document.documentElement.classList.toggle('keys', yes);
+}
+
+/** layer -> the control that opens it. It gets the focus back, also when it was drawn anew in the meantime. */
+export const openers = {
+  gallery: () => $('gal'),
+  settings: () => document.querySelector('.ctl[data-id="settings"]'),
+};
+
+const focusOn = (node) => node.focus({ preventScroll: true, focusVisible: byKey });
+
+function initLayers() {
+  const watch = new MutationObserver(relayer);
+  for (const id of LAYERS) watch.observe($(id), { attributes: true, attributeFilter: ['hidden'] });
+  document.addEventListener('pointerdown', () => usesKeys(false), true);
+  document.addEventListener('keydown', (e) => {
+    usesKeys(true);
+    const top = layers[layers.length - 1];
+    const close = e.key === 'Escape' && top && $(top).querySelector('[data-close]:not([hidden])');
+    if (!close) return;
+    e.preventDefault();
+    close.click();
+  });
+  relayer();
+}
+
+function relayer() {
+  const now = LAYERS.filter((id) => !$(id).hidden);
+  const top = now[now.length - 1];
+  const opened = now.filter((id) => !layers.includes(id));
+  const closed = layers.filter((id) => !now.includes(id));
+  layers = now;
+  for (const id of opened) cameFrom[id] = document.activeElement;
+  for (const id of ['app', 'update', ...LAYERS]) outOfReach($(id), !!top && id !== top);
+  if (!opened.length && !closed.length) return;
+  const moveFocus = () => {
+    if (layers !== now) return;
+    if (opened.includes(top)) {
+      if (top !== 'dialog') focusOn($(top)); // ask() chooses a button
+      return;
+    }
+    const id = closed[0];
+    const back = [openers[id] && openers[id](), cameFrom[id], top && $(top)].find((n) => n && n.isConnected && n !== document.body && !n.closest('[inert], [hidden]'));
+    if (back) focusOn(back);
+  };
+  // Two steps later, when everybody has reacted to the same tap: main.js takes one to bring the bar with the settings button up to date.
+  setTimeout(() => setTimeout(moveFocus, 0), 0);
+}
+
+/** Before Safari 15.5 there is no inert: then at least a screen reader does not go there. */
+function outOfReach(node, on) {
+  if ('inert' in node) node.inert = on;
+  else if (on) node.setAttribute('aria-hidden', 'true');
+  else node.removeAttribute('aria-hidden');
 }
 
 export function setBusy(text) {
@@ -139,14 +223,29 @@ export function switchRow(label, sub, value, onChange) {
 
 /** A labelled segmented control row. options: [[value, label], ...] */
 export function segRow(label, sub, options, value, onChange) {
-  const seg = el('div', { class: 'seg', role: 'group', 'aria-label': label });
-  const buttons = options.map(([v, text]) => {
-    const b = el('button', { text, class: v === value ? 'on' : '' });
+  const seg = el('div', { class: 'seg', role: 'radiogroup', 'aria-label': label });
+  const mark = (at) =>
+    buttons.forEach((x, i) => {
+      x.classList.toggle('on', i === at);
+      x.setAttribute('aria-checked', String(i === at));
+      x.tabIndex = i === Math.max(0, at) ? 0 : -1; // Tab stops once per row, the arrow keys move inside it
+    });
+  const buttons = options.map(([v, text], i) => {
+    const b = el('button', { text, role: 'radio' });
     b.addEventListener('click', () => {
-      buttons.forEach((x) => x.classList.toggle('on', x === b));
+      mark(i);
       onChange(v);
     });
     return b;
+  });
+  mark(options.findIndex(([v]) => v === value));
+  seg.addEventListener('keydown', (e) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const next = buttons[(buttons.indexOf(e.target) + step + buttons.length) % buttons.length];
+    next.focus();
+    next.click();
   });
   seg.append(...buttons);
   return el('div', { class: 'row' }, el('span', { class: 'lbl' }, label, sub ? el('span', { class: 'sub', text: sub }) : null), seg);

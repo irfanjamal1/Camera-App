@@ -6,6 +6,7 @@
 
 import { withTimeout, makeCanvas, log } from './util.js';
 import { graySquare } from './frame.js';
+import { screenAngle } from './level.js';
 
 export const systemStillSupported = () => typeof window.ImageCapture === 'function';
 
@@ -85,19 +86,21 @@ export function matchOrientation(frameGray, photoGray, sameShape) {
   };
 }
 
-const memKey = (front, portrait) => 'cam.sys.' + (front ? 'f' : 'b') + (portrait ? 'p' : 'l');
+// iOS marks every photo of a camera with the same turn, however the phone is held, while the live view follows the
+// screen. So the turn between the two is another one for each of the four ways to hold it.
+const memKey = (front) => 'cam.sys.' + (front ? 'f' : 'b') + (((screenAngle() % 360) + 360) % 360);
 
-function remember(front, portrait, t) {
+function remember(front, t) {
   try {
-    localStorage.setItem(memKey(front, portrait), t.rot + (t.flip ? 'f' : ''));
+    localStorage.setItem(memKey(front), t.rot + (t.flip ? 'f' : ''));
   } catch {
     /* ignore */
   }
 }
 
-function recall(front, portrait) {
+function recall(front) {
   try {
-    const v = localStorage.getItem(memKey(front, portrait));
+    const v = localStorage.getItem(memKey(front));
     const m = v && /^(0|90|180|270)(f?)$/.exec(v);
     return m ? { rot: Number(m[1]), flip: m[2] === 'f' } : null;
   } catch {
@@ -117,9 +120,13 @@ export function orient(img, iw, ih, t) {
   return c;
 }
 
+let failed = 0; // system captures in a row that failed
+
 /**
  * Take a system still.
- * @param {{camera: object, video: HTMLVideoElement, flash: 'off'|'auto'|'on'}} o
+ * @param {{camera: object, video: HTMLVideoElement, flash: 'off'|'auto'|'on', onStuck?: () => void}} o
+ *        onStuck: the capture failed or did not end. WebKit then keeps every later setting of this camera waiting, and
+ *        a camera opened next to it would be the same blocked one: stop it first, then open it again (Camera.open does)
  * @returns {Promise<null | {blob: Blob, img: HTMLImageElement, w: number, h: number,
  *                          t: {rot: number, flip: boolean}, release: () => void}>}
  *          null when the result cannot be trusted (caller should use the live-view capture)
@@ -128,6 +135,7 @@ export async function systemStill(o) {
   const { camera, video } = o;
   const track = camera.track;
   if (!systemStillSupported() || !track || track.readyState !== 'live') return null;
+  if (failed > 1) return null; // it does not work here: do not wait for it with every photo
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh) return null;
@@ -144,8 +152,11 @@ export async function systemStill(o) {
     });
   } catch (e) {
     log('takePhoto failed', e);
+    failed++;
+    if (o.onStuck) o.onStuck();
     return null;
   }
+  failed = 0;
   if (!blob || blob.size < 2000) return null;
 
   const url = URL.createObjectURL(blob);
@@ -164,11 +175,10 @@ export async function systemStill(o) {
   const sameShape = iw >= ih === vw >= vh;
   const photoGray = graySquare(img, iw, ih, N);
   const m = matchOrientation(frameGray, photoGray, sameShape);
-  const portrait = vh > vw;
   let t = m.t;
-  if (m.confident) remember(camera.front, portrait, t);
+  if (m.confident) remember(camera.front, t);
   else {
-    const known = recall(camera.front, portrait);
+    const known = recall(camera.front);
     if (!known || (known.rot === 90 || known.rot === 270) === sameShape) {
       log('system photo orientation unclear', { best: m.best, second: m.second });
       URL.revokeObjectURL(url);

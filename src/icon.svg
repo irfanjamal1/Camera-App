@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- App icon: one lens. Full square on purpose, the phone rounds the corners. After a change: npm run icons -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4a4a51"/><stop offset="1" stop-color="#0f0f12"/></linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#b9b9c4"/></linearGradient>
+    <linearGradient id="coat" x1=".1" y1="0" x2=".9" y2="1"><stop offset="0" stop-color="#7fb2ff"/><stop offset=".5" stop-color="#2b50d8"/><stop offset="1" stop-color="#5a2fb8"/></linearGradient>
+    <radialGradient id="deep" cx=".5" cy=".55" r=".6"><stop offset="0" stop-color="#04050a"/><stop offset=".7" stop-color="#0a1130"/><stop offset="1" stop-color="#14235f"/></radialGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#body)"/>
+  <circle cx="256" cy="256" r="184" fill="url(#ring)"/>
+  <circle cx="256" cy="256" r="156" fill="#050508"/>
+  <circle cx="256" cy="256" r="134" fill="url(#coat)"/>
+  <circle cx="256" cy="256" r="98" fill="url(#deep)"/>
+  <path d="M181 229A80 80 0 0 1 229 181" fill="none" stroke="#ffffff" stroke-opacity=".9" stroke-width="22" stroke-linecap="round"/>
+  <circle cx="420" cy="92" r="24" fill="#ffd60a"/>
+</svg>

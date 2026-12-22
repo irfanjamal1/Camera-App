@@ -10,6 +10,10 @@ const EXTRA = '%EXTRA%'; // large files used by Portrait and Cinematic
 // Minimal WebAssembly module using a SIMD instruction: tells us which engine build this phone needs.
 const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
 
+// The page's security policy does not reach into its workers: a worker takes the policy its own file comes with,
+// and a static host sends none. So it is added here; on other files it has no effect.
+const POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
+
 const SCOPE = self.registration.scope;
 const at = (path) => new URL(path, SCOPE).href;
 
@@ -20,18 +24,43 @@ function extras() {
   } catch {
     simd = false;
   }
-  return [EXTRA.model, simd ? EXTRA.simd : EXTRA.plain];
+  return [EXTRA.model, EXTRA.subject, simd ? EXTRA.simd : EXTRA.plain];
 }
 
-const KNOWN = new Set([...CORE, EXTRA.model, EXTRA.simd, EXTRA.plain]);
+const KNOWN = new Set([...CORE, EXTRA.model, EXTRA.subject, EXTRA.simd, EXTRA.plain]);
 
-/** Fetch one of our files fresh from the site and store it. */
+/** Scripts get the security policy. A redirected response may not answer a page load, so it is copied as well. */
+async function clean(path, res) {
+  const script = path.endsWith('.js');
+  if (!script && !res.redirected) return res;
+  const headers = { 'Content-Type': res.headers.get('Content-Type') || 'text/javascript' }; // the rest describes the transfer
+  if (script) headers['Content-Security-Policy'] = POLICY;
+  return new Response(await res.blob(), { status: 200, headers });
+}
+
+/**
+ * Is this large file the one this build was made with? A copy can be damaged, and right after a release a server can
+ * still hand out the file from before. The page refuses such a file, so it must not get into the cache: it would stay.
+ */
+async function genuine(path, res) {
+  const sum = new Uint8Array(await crypto.subtle.digest('SHA-256', await res.clone().arrayBuffer()));
+  return Array.from(sum, (b) => b.toString(16).padStart(2, '0')).join('') === EXTRA.sums[path];
+}
+
+/** A large file from the copy that the build before this one left: an update is then a matter of kilobytes, not megabytes. */
+async function kept(path) {
+  const res = EXTRA.sums[path] && (await caches.match(at(path)));
+  return res && (await genuine(path, res)) ? res : null;
+}
+
+/** Store one of our files, fetched fresh from the site unless the copy we have is as good. */
 async function store(cache, path) {
+  const same = await kept(path).catch(() => null);
+  if (same) return cache.put(at(path), same);
   const res = await fetch(new Request(at(path), { cache: 'reload', credentials: 'omit' }));
   if (!res.ok || res.type !== 'basic') throw new Error(path + ' -> ' + res.status);
-  // A redirected response may not be used to answer a page load, so keep a clean copy.
-  const clean = res.redirected ? new Response(await res.blob(), { status: 200, headers: res.headers }) : res;
-  await cache.put(at(path), clean);
+  if (EXTRA.sums[path] && !(await genuine(path, res))) throw new Error(path + ' belongs to another build');
+  await cache.put(at(path), await clean(path, res));
 }
 
 self.addEventListener('install', (event) => {
@@ -39,6 +68,13 @@ self.addEventListener('install', (event) => {
     (async () => {
       const cache = await caches.open(CACHE);
       await Promise.all(CORE.map((p) => store(cache, p))); // all of it, or the install fails and is retried
+      // Right after a release a server can still hand out the previous page. It asks for scripts that are
+      // not in this cache (nor on the site any more), so refuse it and try again later.
+      const html = await (await cache.match(at('index.html'))).text();
+      if (!html.includes('data-rev="' + REV + '"')) {
+        await caches.delete(CACHE);
+        throw new Error('the page belongs to another build');
+      }
       await Promise.allSettled(extras().map((p) => store(cache, p))); // best effort; fetched on demand otherwise
     })()
   );
@@ -65,8 +101,11 @@ async function asset(path) {
   const hit = await cache.match(at(path));
   if (hit) return hit;
   const res = await fetch(new Request(at(path), { credentials: 'omit' }));
-  if (res.ok && res.type === 'basic' && !res.redirected) cache.put(at(path), res.clone()).catch(() => {});
-  return res;
+  if (!res.ok || res.type !== 'basic' || res.redirected) return res;
+  const ours = await clean(path, res);
+  const copy = ours.clone(); // the page does not wait for the check: it makes its own
+  (async () => (!EXTRA.sums[path] || (await genuine(path, copy))) && cache.put(at(path), copy))().catch(() => {});
+  return ours;
 }
 
 self.addEventListener('fetch', (event) => {

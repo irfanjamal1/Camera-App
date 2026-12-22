@@ -1,5 +1,7 @@
 // User settings. Persisted in localStorage (nothing sensitive: only UI preferences).
 
+import { FILTERS } from './frame.js';
+
 const KEY = 'cam.settings.v2';
 
 export const DEFAULTS = Object.freeze({
@@ -22,6 +24,7 @@ export const DEFAULTS = Object.freeze({
   qr: true,
   wbLock: false,
   sysStill: false, // experimental: iOS still pipeline (ImageCapture.takePhoto)
+  enhance: true, // photos are merged from several frames (src/engine.js)
   jpegQ: 0.92,
 
   videoRes: '1080', // '720' | '1080' | '2160'
@@ -57,7 +60,7 @@ const VALID = {
   torch: (v) => typeof v === 'boolean',
   timer: (v) => [0, 3, 5, 10].includes(v),
   aspect: (v) => ['4:3', '16:9', '1:1'].includes(v),
-  filter: (v) => typeof v === 'string' && v.length < 20,
+  filter: (v) => typeof v === 'string' && Object.prototype.hasOwnProperty.call(FILTERS, v),
   ev: (v) => typeof v === 'number' && v >= -2 && v <= 2,
   depth: (v) => typeof v === 'number' && v >= 1 && v <= 10,
   grid: (v) => typeof v === 'boolean',
@@ -66,6 +69,7 @@ const VALID = {
   qr: (v) => typeof v === 'boolean',
   wbLock: (v) => typeof v === 'boolean',
   sysStill: (v) => typeof v === 'boolean',
+  enhance: (v) => typeof v === 'boolean',
   jpegQ: (v) => typeof v === 'number' && v >= 0.5 && v <= 1,
   videoRes: (v) => ['720', '1080', '2160'].includes(v),
   videoFps: (v) => [24, 30, 60].includes(v),
