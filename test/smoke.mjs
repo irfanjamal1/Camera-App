@@ -1,0 +1,23 @@
+import { startServer, stopServer, launch, BASE, MOCK } from './lib.mjs';
+import fs from 'node:fs';
+await startServer();
+const browser = await launch();
+const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+await ctx.addInitScript({ path: MOCK });
+const page = await ctx.newPage();
+const errors = [];
+page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(m.text()); } console.log('[' + m.type() + ']', m.text().slice(0, 300)); });
+page.on('pageerror', (e) => { errors.push(e.message); console.log('[pageerror]', e.message); });
+await page.goto(BASE + '/app/index.html');
+await page.waitForFunction(() => window.__cam && window.__cam.camera.live, null, { timeout: 15000 });
+await page.waitForTimeout(800);
+console.log('frame', await page.evaluate(() => JSON.stringify(window.__cam.camera.frameSize())), 'gum', await page.evaluate(() => JSON.stringify(window.__mock.gum)));
+await page.screenshot({ path: 'shot-photo.png' });
+await page.locator('#shutter').tap();
+for (let i = 0; i < 50; i++) { const n = await page.evaluate(() => window.__cam.store.count()); if (n >= 1) break; await page.waitForTimeout(200); }
+console.log('count', await page.evaluate(() => window.__cam.store.count()), 'busy', await page.evaluate(() => window.__cam.busy));
+const rec = await page.evaluate(async () => { const a = await window.__cam.store.all(); const r = a[0]; return { type: r.type, w: r.w, h: r.h, size: r.blob.size, mime: r.blob.type, thumb: r.thumb && r.thumb.size, mode: r.mode }; });
+console.log('record', JSON.stringify(rec));
+console.log('csp', await page.evaluate(() => JSON.stringify(window.__csp)));
+console.log('errors', errors.length);
+await browser.close(); stopServer();

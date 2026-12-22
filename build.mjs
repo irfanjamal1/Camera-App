@@ -63,12 +63,23 @@ const rev = createHash('sha256')
   .update(htmlSource)
   .digest('hex')
   .slice(0, 12);
+/** Version and build time. Rebuilding an unchanged tree keeps the old label, so the output is identical. */
+function buildLabel() {
+  try {
+    const m = fs.readFileSync(path.join(root, 'index.html'), 'utf8').match(/data-build="([^"]*)" data-rev="([0-9a-f]+)"/);
+    if (m && m[2] === rev && m[1].startsWith(pkg.version + ' ')) return m[1];
+  } catch {
+    /* first build */
+  }
+  return pkg.version + ' (' + stamp + ' UTC)';
+}
+
 const html = fs
   .readFileSync(path.join(root, 'src/index.html'), 'utf8')
   .replace('%CSS%', 'assets/' + cssName)
   .replace('%JS%', 'assets/' + jsName)
   .replace('%REV%', rev)
-  .replace('%BUILD%', pkg.version + ' (' + stamp + ' UTC)');
+  .replace('%BUILD%', buildLabel());
 if (/%[A-Z]+%/.test(html)) throw new Error('unreplaced placeholder in index.html');
 fs.writeFileSync(path.join(root, 'index.html'), html);
 fs.writeFileSync(path.join(root, 'version.json'), JSON.stringify({ version: pkg.version, rev }) + '\n');

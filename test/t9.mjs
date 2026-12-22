@@ -1,0 +1,100 @@
+// Group 9: offline use (service worker) and switching to a new build.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import { startServer, stopServer, launch, open, ready, count, waitCount, waitIdle, records, setMode, shutter, check, summary, REPO } from './h.mjs';
+const build = () => execFileSync('node', ['build.mjs'], { cwd: REPO, stdio: 'pipe' });
+const rev = () => JSON.parse(fs.readFileSync(REPO + '/version.json', 'utf8')).rev;
+const css = REPO + '/src/app.css';
+const cssOriginal = fs.readFileSync(css, 'utf8');
+const htmlOriginal = fs.readFileSync(REPO + '/index.html'); // put back at the end, so the tree is left exactly as found
+const revA = rev();
+await startServer();
+const browser = await launch();
+const offline = (page) => page.evaluate(() => window.__cam.app.offlineStatus());
+try {
+  let page = await open(browser, { serviceWorkers: 'allow' });
+  const ctx = page.context();
+  const failed = [];
+  page.on('requestfailed', (r) => failed.push(r.url()));
+
+  console.log('T52 first visit stores the app on the device');
+  await page.waitForFunction(() => navigator.serviceWorker && navigator.serviceWorker.controller, null, { timeout: 30000 });
+  await page.waitForFunction(() => window.__cam.app.offlineStatus().then((s) => s && s.core && s.extra === s.extraTotal), null, { timeout: 40000 });
+  let st = await offline(page);
+  check('everything needed is stored (page, scripts, styles, portrait engine)', st.core && st.extra === 2 && st.rev === revA, JSON.stringify(st));
+  check('user is told once', await page.evaluate(() => /offline/i.test(document.getElementById('toast').textContent)));
+  const names = await page.evaluate(() => caches.keys());
+  check('one cache, named after the build', names.length === 1 && names[0] === 'camera-' + revA, names.join(','));
+  const cached = await page.evaluate(async () => (await (await caches.open((await caches.keys())[0])).keys()).map((r) => new URL(r.url).pathname.replace('/app/', '')));
+  check('only the app\'s own files are stored', cached.every((p) => /^(index\.html|assets\/[\w.-]+\.(js|css)|vendor\/[\w/.-]+\.(wasm|tflite))$/.test(p)) && cached.length === 10, cached.join(' '));
+
+  console.log('T53 no connection at all');
+  await ctx.setOffline(true);
+  failed.length = 0;
+  await page.reload();
+  await ready(page);
+  check('app starts offline and the camera runs', await page.evaluate(() => window.__cam.camera.live && document.body.dataset.rev.length > 0));
+  await shutter(page); await waitCount(page, 1); await waitIdle(page);
+  check('photo taken and stored offline', (await records(page))[0].type === 'image');
+  await page.evaluate(async () => { const img = new Image(); img.src = await new Promise((res) => { const c = document.createElement('canvas'); c.width = c.height = 8; res(c.toDataURL()); }); });
+  await setMode(page, 'portrait');
+  await page.waitForFunction(() => !document.getElementById('fx').hidden, null, { timeout: 25000 });
+  check('Portrait engine loads offline (and passes its checksum)', !(await page.evaluate(() => /could not load/.test(document.getElementById('hint').textContent))));
+  await setMode(page, 'slomo');
+  await shutter(page); await page.waitForFunction(() => !!window.__cam.session, null, { timeout: 15000 }); await page.waitForTimeout(1200);
+  await shutter(page); await waitCount(page, 2, 15000); await waitIdle(page, 15000);
+  check('slo-mo (lazily loaded encoder code) works offline', (await records(page))[0].mode === 'slomo');
+  await setMode(page, 'photo');
+  const versionOffline = await page.evaluate(() => fetch('version.json?t=1').then(() => 'answered', () => 'failed'));
+  check('the update check is never answered from storage', versionOffline === 'failed');
+  const otherOffline = await page.evaluate(() => fetch('src/checksums.js').then(() => 'answered', () => 'failed'));
+  check('files that are not part of the app are not served from storage', otherOffline === 'failed');
+  await page.goto(page.url().split('?')[0] + '?v=whatever');
+  await ready(page);
+  check('starts offline from an address with a version tag too', await page.evaluate(() => window.__cam.camera.live));
+  check('captures are still there', (await count(page)) === 2);
+  check('nothing the app needed was missing offline', failed.filter((u) => !/version\.json|checksums\.js/.test(u)).length === 0, failed.join(' '));
+
+  console.log('T54 update tapped while offline');
+  await page.evaluate(() => { window.__fakeUpdate = true; });
+  await ctx.setOffline(false);
+
+  console.log('T55 a new build is published');
+  fs.writeFileSync(css, cssOriginal + '\n/* test build marker */\n');
+  build();
+  const revB = rev();
+  check('the new build has a different revision', revB !== revA, revA + ' -> ' + revB);
+  await page.evaluate(() => window.__cam.checkForUpdate());
+  await page.waitForFunction(() => !document.getElementById('update').hidden, null, { timeout: 8000 });
+  check('the running app notices and offers the update', true);
+  check('it keeps running the old build until asked', (await page.evaluate(() => document.body.dataset.rev)) === revA);
+  await ctx.setOffline(true);
+  await page.locator('#update').tap();
+  await page.waitForTimeout(600);
+  check('offline: says so and stays put', /offline/i.test(await page.locator('#toast').textContent()) && (await page.evaluate(() => document.body.dataset.rev)) === revA);
+  await ctx.setOffline(false);
+  await Promise.all([page.waitForNavigation({ timeout: 40000 }), page.locator('#update').tap()]);
+  await ready(page);
+  check('after tapping, the app is running the new build', (await page.evaluate(() => document.body.dataset.rev)) === revB, await page.evaluate(() => document.body.dataset.rev));
+  await page.waitForFunction(() => window.__cam.app.offlineStatus().then((s) => s && s.core), null, { timeout: 20000 });
+  st = await offline(page);
+  check('the new build is the one stored for offline use', st.rev === revB && st.core, JSON.stringify(st));
+  check('the old copy was removed', (await page.evaluate(() => caches.keys())).join(',') === 'camera-' + revB);
+  check('the update prompt is gone', await page.evaluate(() => document.getElementById('update').hidden));
+  check('captures survived the update', (await count(page)) === 2);
+  await ctx.setOffline(true);
+  await page.reload(); await ready(page);
+  check('and the new build starts offline', (await page.evaluate(() => document.body.dataset.rev)) === revB && (await page.evaluate(() => window.__cam.camera.live)));
+  await ctx.setOffline(false);
+  check('no console errors', page.errors.filter((e) => !/ERR_INTERNET_DISCONNECTED|Failed to load resource/.test(e)).length === 0, page.errors.join(' | '));
+  check('no CSP violations', (await page.evaluate(() => window.__csp.length)) === 0, await page.evaluate(() => window.__csp.join(' | ')));
+} finally {
+  fs.writeFileSync(css, cssOriginal);
+  build();
+  if (rev() === revA) fs.writeFileSync(REPO + '/index.html', htmlOriginal);
+  await browser.close(); stopServer();
+}
+console.log('  restored build: ' + (rev() === revA ? 'same revision as before' : 'REVISION CHANGED ' + rev()));
+const r = summary();
+console.log(`\n${r.passes} passed, ${r.failures} failed`);
+process.exit(r.failures ? 1 : 0);

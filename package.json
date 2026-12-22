@@ -5,12 +5,14 @@
   "description": "On-device camera web app for iPhone (GitHub Pages)",
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node test/run.mjs"
   },
   "devDependencies": {
     "@mediapipe/selfie_segmentation": "0.1.1675465747",
     "esbuild": "0.28.2",
     "jsqr": "1.4.0",
-    "mp4-muxer": "5.2.2"
+    "mp4-muxer": "5.2.2",
+    "playwright-core": "1.63.0"
   }
 }
