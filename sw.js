@@ -2,9 +2,9 @@
 // Generated into /sw.js by build.mjs (the lists below are filled in at build time). It only ever
 // answers same-origin GET requests for this app's own files, and it never stores anything else.
 
-const REV = "2f692c6f13fb";
+const REV = "d47921fbb538";
 const CACHE = 'camera-' + REV;
-const CORE = ["assets/app-87c5ca61c9.css","assets/app-IHA4GZEV.js","assets/chunk-DNQ2KKUG.js","assets/chunk-G3ETU4A5.js","assets/chunk-M4RFY3QP.js","assets/chunk-MZH6IFAX.js","assets/chunk-RTNSQ3WH.js","index.html"]; // page, styles and scripts: everything needed to start
+const CORE = ["assets/app-87c5ca61c9.css","assets/app-RHJJJK2L.js","assets/chunk-DNQ2KKUG.js","assets/chunk-G3ETU4A5.js","assets/chunk-M4RFY3QP.js","assets/chunk-MZH6IFAX.js","assets/chunk-RTNSQ3WH.js","index.html"]; // page, styles and scripts: everything needed to start
 const EXTRA = {"model":"vendor/models/selfie_segmentation.tflite","simd":"vendor/tflite/tflite-simd.wasm","plain":"vendor/tflite/tflite.wasm"}; // large files used by Portrait and Cinematic
 
 // Minimal WebAssembly module using a SIMD instruction: tells us which engine build this phone needs.

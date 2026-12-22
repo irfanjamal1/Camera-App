@@ -925,7 +925,8 @@ async function refreshGalleryButton() {
     const old = galleryUrl;
     galleryUrl = thumb ? URL.createObjectURL(thumb) : null;
     $('gal').style.backgroundImage = galleryUrl ? 'url("' + galleryUrl + '")' : '';
-    if (old) URL.revokeObjectURL(old);
+    // Chrome can ask for the old picture once more right after the switch, so it is released a little later.
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
     // The stored picture takes over from the instant preview once nothing newer is being developed.
     if (darkroom.pending === 0) $('galprev').hidden = true;
   } catch (e) {
