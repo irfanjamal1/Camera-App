@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const TEST = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.join(TEST, 'out');
 fs.mkdirSync(OUT, { recursive: true });
-const all = ['unit.test', 'motion.test', 'smoke', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9'];
+const all = ['unit.test', 'motion.test', 'smoke', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'];
 const pick = process.argv.slice(2).map((a) => a.replace(/\.mjs$/, ''));
 const files = pick.length ? all.filter((f) => pick.includes(f)) : all;
 let failed = 0;

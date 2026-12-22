@@ -44,7 +44,7 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 | `src/night.js`, `src/pano.js`, `src/motion.js` | Frame stacking, sweep panorama, shift estimation |
 | `src/qr.js`, `src/level.js`, `src/sysstill.js` | QR scanner, level, experimental system still path |
 | `src/sw.js` | Service worker template (filled in by the build) |
-| `src/app.css`, `src/index.html` | Styles (glass theme at the end of the file) and page template |
+| `src/app.css`, `src/index.html` | Styles (glass theme, then the wide-screen layout, at the end of the file) and page template |
 | `vendor/`, `src/vendor/` | TFLite WASM runtime and the segmentation model (checksummed) |
 | `test/` | Tests; `mock-camera.js` is the simulated iPhone camera |
 
@@ -101,7 +101,7 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 
 ## Tests
 
-`test/t1`-`t9` drive the built app in headless Chrome against `test/mock-camera.js`:
+`test/t1`-`t10` drive the built app in headless Chrome against `test/mock-camera.js`:
 
 | File | Covers |
 | --- | --- |
@@ -114,6 +114,7 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 | `t7` | Still paths at real 12 MP |
 | `t8` | Storage that hangs, is slow or drops; slow developing; instant stop; legacy import |
 | `t9` | Offline start and use, switching to a new build (rebuilds the tree, then restores it) |
+| `t10` | Wide-screen layout (desktop), and that phones do not get it |
 
 Add a check for every behaviour you change, and prove a new test can fail before trusting it.
 Passing here means the logic is right in Chrome; it does not prove iPhone behaviour.

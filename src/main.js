@@ -678,7 +678,7 @@ function renderModes() {
   nav.textContent = '';
   for (const m of MODES) {
     if (!modeAvailable(m)) continue;
-    const b = el('button', { class: 'mode' + (m === state.mode ? ' on' : ''), text: MODE_LABEL[m], data: { mode: m } });
+    const b = el('button', { class: 'mode' + (m === state.mode ? ' on' : ''), data: { mode: m } }, icon(m), el('span', { text: MODE_LABEL[m] }));
     b.addEventListener('click', () => setMode(m));
     nav.append(b);
   }
