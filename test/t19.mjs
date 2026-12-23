@@ -160,7 +160,9 @@ if (part('pieces')) {
             get: (q) => ask(() => rows.filter((e) => inside(q)(e.key)).map(handOut)[0]),
             getAll: (q, most) => ask(() => rows.filter((e) => inside(q)(e.key)).slice(0, most).map(handOut)),
             getAllKeys: (q) => ask(() => rows.filter((e) => inside(q)(e.key)).map((e) => e.key)),
+            count: () => ask(() => rows.length),
             delete: (q) => ask(() => drop(rows, q)),
+            count: () => ask(() => rows.length),
             openCursor: () => ask(() => null),
           };
         };
@@ -291,6 +293,7 @@ try {
   length = await recordFor(page, 3);
   const died = length();
   await crash(page);
+  const dead = length(); // on a busy computer it goes on recording for a moment
   page = await appPage(ctx);
   check('the user is told', await recovered(page), (await said(page)).join(' | '));
   recs = await records(page);
@@ -299,7 +302,7 @@ try {
   const created = await page.evaluate(async () => ((await window.__cam.store.all())[0] || {}).created);
   check('it carries the time of the recording, not of the recovery', created >= tapped - 100 && created < tapped + 3000, created - tapped + ' ms after the tap');
   p = await probe(page, [MARK.red, MARK.green]);
-  check('it plays, up to the last seconds before the end', p.duration > died - 3.5 && p.duration < died + 0.5 && color.isRed(p.px[0]) && color.isGreen(p.px[1]) && p.hasAudio, `${p.duration} s of ${died} s ` + JSON.stringify(p));
+  check('it plays, up to the last seconds before the end', p.duration > died - 3.5 && p.duration < dead + 0.5 && color.isRed(p.px[0]) && color.isGreen(p.px[1]) && p.hasAudio, `${p.duration} s of ${died} to ${dead} s ` + JSON.stringify(p));
   check('the gallery shows its real length', Math.abs(r.duration - p.duration) <= 0.6, r.duration + ' for ' + p.duration);
   await waitIdle(page); await page.waitForTimeout(500);
   check('its pieces stay while the app runs (WebKit plays it from them)', (await left(page)).takes === 1, JSON.stringify(await left(page)));
@@ -475,6 +478,7 @@ try {
   p = await probe(page, [MARK.red]);
   check('the database never answers: the recording is saved as before, the controls are free at once', (await count(page)) === 1 && p.duration > 2.3 && color.isRed(p.px[0]) && free < 300, `${p.duration} s, free after ${Math.round(free)} ms`);
   await page.evaluate(() => { window.__asleep = ''; });
+  await page.waitForFunction(() => { const s = window.__cam.store.status(); return s.mode === 'disk' && !s.pendingWrites; }, null, { timeout: 40000 }).catch(() => {});
   /** Files a recording of 2 MB while there is room for so many bytes. What happens first on the disk? */
   const order = (room, fails = 0) => page.evaluate(async ([room, fails]) => {
     const { rescue } = window.__cam;

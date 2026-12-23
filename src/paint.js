@@ -73,8 +73,7 @@ class GpuPainter {
   constructor(canvas) {
     this.canvas = canvas;
     this.gpu = true;
-    // preserveDrawingBuffer: Safari 17.4 to 18.3 may look at the canvas after its buffer was cleared for the next picture.
-    const gl = (this.gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true, failIfMajorPerformanceCaveat: true }));
+    const gl = (this.gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, failIfMajorPerformanceCaveat: true }));
     if (!gl) throw new Error('no WebGL 2');
     const program = gl.createProgram();
     for (const [kind, text] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {

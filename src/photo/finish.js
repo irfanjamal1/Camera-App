@@ -210,12 +210,13 @@ class Thumb {
   }
 }
 
-async function thumb(g, p, t) {
-  const s = g.texture(t.w, t.h, 'rgba8', true);
-  g.pass(p.small, s, { u_t: t, u_size: [t.w, t.h] });
+/** A texture in small. @param {object} pass the program: small takes single points, mean the mean of every place */
+async function thumb(g, pass, t, { w, h } = t) {
+  const s = g.texture(w, h, 'rgba8', true);
+  g.pass(pass, s, { u_t: t, u_size: [w, h] });
   const px = await g.read(s);
   g.free(s);
-  return new Thumb(px, t.w, t.h);
+  return new Thumb(px, w, h);
 }
 
 /** Brightness steps that do not occur in the picture borrow from the nearest one that does. */
@@ -232,8 +233,10 @@ export function fillGaps(table, otherwise) {
 /**
  * Noise (standard deviation) of every band for each brightness step.
  * @param {number} share which part of the blocks counts as flat: few in a picture, more in a difference
+ * @param {Thumb | null} trust of a difference: where the two frames were not taken for the same, it holds no noise. A step in which
+ *        hardly anything stood still is -1: what the others have is no limit for its noise, see settle()
  */
-async function measureBands(g, p, pyr, light, share, scale) {
+async function measureBands(g, p, pyr, light, share, scale, trust = null) {
   const out = Array.from({ length: BINS }, () => new Array(LEVELS).fill(NaN));
   const maps = [];
   for (let l = 0; l < LEVELS; l++) {
@@ -246,33 +249,40 @@ async function measureBands(g, p, pyr, light, share, scale) {
     const { w, h } = maps[l];
     const px = await g.read(maps[l]);
     const bins = Array.from({ length: BINS }, () => []);
+    const moved = new Array(BINS).fill(0);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const v = light.at((x + 0.5) / w, (y + 0.5) / h);
-        if (scale < 1 && !px[(y * w + x) * 4]) continue; // nothing was trusted here: no difference, but no measurement either
-        if (v > 0.01 && v < 0.985) bins[Math.min(BINS - 1, Math.floor(v * BINS))].push(px[(y * w + x) * 4]); // clipped areas have no noise
+        if (!(v > 0.01 && v < 0.985)) continue; // clipped areas have no noise
+        const b = Math.min(BINS - 1, Math.floor(v * BINS));
+        if (trust && trust.at((x + 0.5) / w, (y + 0.5) / h) < 0.5) moved[b]++;
+        else bins[b].push(px[(y * w + x) * 4]);
       }
     }
     bins.forEach((list, b) => {
-      if (list.length < 12) return;
+      // Where nearly all of a step has moved, the few places that agree do so by chance, and hold too little noise.
+      if (moved[b] >= 12 && (list.length < 12 || moved[b] > 9 * list.length)) out[b][l] = -1;
+      if (list.length < 12 || out[b][l] < 0) return;
       list.sort((a, c) => a - c);
       const q = list[Math.floor(list.length * share)] / 255;
       out[b][l] = ((q * q) / 8) * 1.2533 * scale; // undo the encoding; mean deviation -> standard deviation
     });
   }
   g.free(...maps);
-  return fillGaps(out, 0);
+  return fillGaps(out, trust ? NaN : 0);
 }
 
-/** Per-frame noise of every band, from the difference of two aligned frames (takes over both textures). */
-export async function differenceBands(g, dy, dc, small) {
+/** Per-frame noise of every band, from the difference of two aligned frames (takes over both textures). null: hardly anything stood still. */
+export async function differenceBands(g, dy, dc, small, trusted) {
   const p = compileFinish(g);
-  const light = await thumb(g, p, small);
+  const light = await thumb(g, p.small, small);
+  const trust = await thumb(g, p.mean, trusted, small);
   const Y = pyramid(g, p, dy, LEVELS);
   const C = pyramid(g, p, dc, LEVELS);
-  const out = { y: await measureBands(g, p, Y, light, 0.4, Math.SQRT1_2), c: await measureBands(g, p, C, light, 0.4, Math.SQRT1_2) };
+  const out = { y: await measureBands(g, p, Y, light, 0.4, Math.SQRT1_2, trust), c: await measureBands(g, p, C, light, 0.4, Math.SQRT1_2, trust) };
   g.free(...Y, ...C);
-  return out;
+  const [grain] = fillGaps(out.y.map(([v]) => [v < 0 ? NaN : v]), NaN)[3]; // at medium brightness, or what comes nearest to it
+  return grain >= 0 ? { ...out, grain } : null;
 }
 
 /** A single picture cannot tell fine texture from noise. No camera frame is noisier than this, band by band. */
@@ -285,7 +295,10 @@ const WORST = { y: [0.075, 0.035, 0.016, 0.009], c: [0.05, 0.04, 0.03, 0.02] };
  */
 function settle(between, flat, frames) {
   const root = Math.sqrt(frames);
-  const one = (name) => flat[name].map((row, b) => row.map((f, l) => (between ? Math.min(Math.max(between[name][b][l], f * root), between[name][b][l] * 1.5) : Math.min(f, WORST[name][l]))));
+  const one = (name) => flat[name].map((row, b) => row.map((f, l) => {
+    const d = between ? between[name][b][l] : NaN;
+    return d >= 0 ? Math.min(Math.max(d, f * root), d * 1.5) : Math.min(f, WORST[name][l]); // -1, NaN: the frames did not tell
+  }));
   return { y: one('y'), c: one('c') };
 }
 
@@ -404,7 +417,7 @@ export async function finish(g, m, o = {}) {
   g.free(m.y);
   const Y = pyramid(g, p, y0, LEVELS + 1);
   const C = pyramid(g, p, c0, LEVELS);
-  const small = await thumb(g, p, Y[LEVELS + 1]);
+  const small = await thumb(g, p.small, Y[LEVELS + 1]);
   const flat = { y: await measureBands(g, p, Y, small, 0.12, 1), c: await measureBands(g, p, C, small, 0.12, 1) };
   if (o.check) o.check();
   const noise = settle(m.bands, flat, m.frames);

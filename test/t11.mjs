@@ -732,6 +732,96 @@ const parts = {
     return page;
   },
 
+  async lost() {
+    console.log('T79 iOS ends its graphics process: no black photo without a word, and the engine asks for less');
+    const page = await start({
+      trusted: false,
+      init: () => {
+        // The next so many full-size canvases are emptied just before the page writes them to a file, as WebKit leaves them.
+        window.__drop = 0;
+        const empty = (c) => {
+          if (!(c instanceof HTMLCanvasElement) || c.width < 900 || window.__drop < 1) return;
+          window.__drop--;
+          const x = c.getContext('2d');
+          x.setTransform(1, 0, 0, 1, 0, 0);
+          x.fillStyle = '#000';
+          x.fillRect(0, 0, c.width, c.height);
+        };
+        const { toBlob } = HTMLCanvasElement.prototype;
+        HTMLCanvasElement.prototype.toBlob = function (...a) { empty(this); return toBlob.apply(this, a); };
+        const bitmap = window.createImageBitmap.bind(window);
+        window.createImageBitmap = (from, ...a) => { if (!a.length) empty(from); return bitmap(from, ...a); };
+      },
+    });
+    const drop = (n) => page.evaluate((n) => { window.__drop = n; }, n);
+    const toast = () => page.locator('#toast').textContent();
+    const sees = async (i = 0) => scene((await samples(page, (await records(page))[i].id, MARKS)).px);
+    await page.evaluate(() => window.__cam.app.set('enhance', false));
+
+    await drop(1);
+    await shutter(page);
+    await waitCount(page, 1);
+    await waitIdle(page);
+    check('the canvas was lost, the camera is there: a new picture is taken, and the app says so', (await sees()) && /a moment later/.test(await toast()), await toast());
+    await drop(1);
+    await page.evaluate(() => { document.getElementById('shutter').addEventListener('click', () => window.__mock.mute(true), { once: true }); });
+    await shutter(page);
+    await page.waitForFunction(() => /take it again/.test(document.getElementById('toast').textContent), null, { timeout: 8000 }).catch(() => {});
+    await waitIdle(page);
+    check('the camera went down as well: nothing black is stored, and the user is told', (await count(page)) === 1 && /Could not save that photo/.test(await toast()), (await count(page)) + ' ' + (await toast()));
+    await page.evaluate(() => window.__mock.mute(false));
+
+    await page.waitForTimeout(5500); // so long after an interruption a black photo is no longer put down to it
+    await page.evaluate(() => { window.__mock.dim = 0; });
+    await page.waitForTimeout(600);
+    await shutter(page);
+    await waitCount(page, 2);
+    await waitIdle(page);
+    const covered = (await samples(page, (await records(page))[0].id, MARKS)).px;
+    check('a covered lens: the black photo is stored', covered.every((p) => Math.max(...p) < 12), JSON.stringify(covered));
+    await page.evaluate(() => { window.__mock.dim = 1; window.__cam.app.set('enhance', true); });
+    await page.waitForTimeout(600);
+
+    await page.waitForFunction(() => window.__cam.engine.ready, null, { timeout: 25000 });
+    await drop(1);
+    await shutter(page);
+    await waitCount(page, 3);
+    await waitIdle(page);
+    check('the plain frame was lost: there is a photo, not a black one', await sees());
+
+    // The context goes while the engine puts a photo together.
+    await page.evaluate(() => {
+      const e = window.__cam.engine;
+      const shoot = e.shoot.bind(e);
+      window.__most = [];
+      e.shoot = (v, o) => (window.__most.push(o.most), shoot(v, o));
+    });
+    const lose = async (n) => {
+      await page.evaluate(() => { window.__cam.engine.wins = 3; window.__hold(); });
+      await shutter(page);
+      await page.waitForFunction(() => [...window.__cam.engine.jobs.values()].some((j) => j.merging), null, { timeout: 5000 });
+      await page.evaluate(() => { window.__cam.engine._message({ t: 'lost', why: 'graphics context lost' }); window.__release(); });
+      await waitCount(page, n);
+      await waitIdle(page);
+      return page.evaluate(() => { const e = window.__cam.engine; return { strikes: e.strikes, trusted: e.trusted, kept: JSON.parse(localStorage.getItem('cam.engine.v1')).strikes }; });
+    };
+    const once = await lose(4);
+    check('lost while merging: the photo is there, and it is remembered', (await sees()) && once.strikes === 1 && !once.trusted && once.kept === 1, JSON.stringify(once));
+    await page.waitForFunction(() => window.__cam.engine.ready, null, { timeout: 25000 });
+    await page.waitForTimeout(500);
+    const lines = perf(page).length;
+    await page.evaluate(() => { window.__most = []; });
+    await shutter(page);
+    await waitCount(page, 5);
+    await waitIdle(page);
+    const next = perf(page).slice(lines);
+    check('the next photo: stored plain first, and made from three frames at most', next[0].first === 'plain' && (await page.evaluate(() => window.__most[0])) === 3, JSON.stringify(next));
+    const twice = await lose(6);
+    check('after the second time the engine stays off, and photos are taken without it', twice.kept === 2 && (await sees()) && (await page.evaluate(() => !window.__cam.engine.ready && /switched off/.test(window.__cam.engine.why))), JSON.stringify(twice));
+    page.ended = true;
+    return page;
+  },
+
   async import() {
     console.log('T70 photos from the system camera get their date');
     const page = await start();

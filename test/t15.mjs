@@ -608,6 +608,87 @@ try {
     check('no console errors', page.errors.length === 0, page.errors.join(' | '));
     await page.context().close();
   });
+  await part('T166', async () => {
+    console.log('T166 "Automatic" is the camera with the main lens, also where iOS answers with the ultra-wide lens alone');
+    const open11 = (init) => open(browser, { init: init || (() => window.__mock.phone11()) });
+    const id = (p) => p.evaluate(() => window.__cam.camera.deviceId);
+    const chips = async (p) => (await p.locator('.zchip').allTextContents()).join(',');
+    const gums = (p) => p.evaluate(() => window.__mock.gum.filter((c) => c.video).length);
+    const again = async (p) => { await p.reload(); await ready(p); await settled(p); };
+    page = await open11();
+    await settled(page);
+    check('first start: the main lens, which has the full photo size', (await id(page)) === 'back-wide' && (await opens(page)) === 2 && (await alive(page)) === 1, (await id(page)) + ', openings: ' + (await opens(page)) + ', running: ' + (await alive(page)));
+    check('zoom buttons without .5, 1x is the main lens', (await chips(page)).startsWith('1\u00d7,2') && (await page.evaluate(() => window.__mock.current.st.zoom)) === 1, await chips(page));
+    check('it stays "Automatic", without a message', await page.evaluate(() => window.__cam.state.deviceId === '' && !/lens/i.test(document.getElementById('toast').textContent)));
+    await again(page);
+    check('second start: opened once, the list is not asked for', (await id(page)) === 'back-wide' && (await gums(page)) === 1 && !(await page.evaluate(() => window.__mock.lists)), (await id(page)) + ', openings: ' + (await gums(page)));
+    await page.locator('#flip').tap(); await settled(page);
+    check('the front camera is not asked for by that id', (await page.evaluate(() => window.__cam.camera.front && !window.__mock.gum.at(-1).video.deviceId)));
+    await page.locator('#flip').tap(); await settled(page);
+    check('flipped twice: the same camera, one opening each', (await id(page)) === 'back-wide' && (await gums(page)) === 3, String(await gums(page)));
+    await page.waitForTimeout(300); // until it is written down that the rear camera is in use again
+    await page.evaluate(() => localStorage.setItem('cam.rear', 'an-old-id ' + navigator.userAgent));
+    await again(page);
+    check('an id that is not valid any more: found again', (await id(page)) === 'back-wide' && (await gums(page)) === 2 && (await page.evaluate(() => localStorage.getItem('cam.rear'))).startsWith('back-wide '), (await id(page)) + ', openings: ' + (await gums(page)));
+    await page.evaluate(() => localStorage.setItem('cam.rear', 'back-uw an older iOS'));
+    await again(page);
+    check('what an older iOS version gave is not taken for true', (await id(page)) === 'back-wide', await id(page));
+    await page.evaluate(() => window.__cam.app.set('deviceId', 'back-dualwide')); await settled(page);
+    check('both lenses can be chosen in Settings, then with .5', (await id(page)) === 'back-dualwide' && (await chips(page)).startsWith('.5,1\u00d7,2'), (await id(page)) + ' ' + (await chips(page)));
+    await page.evaluate(() => window.__cam.app.set('deviceId', 'back-uw')); await settled(page);
+    check('a lens pinned in Settings stays, and has no .5', (await id(page)) === 'back-uw' && !(await chips(page)).includes('.5'), (await id(page)) + ' ' + (await chips(page)));
+    await page.waitForTimeout(300);
+    await again(page);
+    check('also after a new start', (await id(page)) === 'back-uw' && (await gums(page)) === 1, await id(page));
+    await page.evaluate(() => window.__cam.app.set('deviceId', '')); await settled(page);
+    check('back to "Automatic"', (await id(page)) === 'back-wide', await id(page));
+    check('no console errors', page.errors.length === 0, page.errors.join(' | '));
+    await page.context().close();
+
+    page = await open11(() => {
+      window.__mock.phone11();
+      window.__mock.devices = window.__mock.devices.filter((d) => d.deviceId !== 'back-dualwide');
+      ['Kamera przednia', 'Tylny aparat ultraszerokok\u0105tny', 'Tylny aparat'].forEach((label, i) => (window.__mock.devices[i].label = label));
+    });
+    await settled(page);
+    check('no camera with several lenses, other language: the main lens, no .5', (await id(page)) === 'back-wide' && (await chips(page)).startsWith('1\u00d7,2'), (await id(page)) + ' ' + (await chips(page)));
+    await again(page);
+    check('and opened once from then on', (await id(page)) === 'back-wide' && (await gums(page)) === 1, String(await gums(page)));
+    await page.context().close();
+
+    page = await open11(() => { window.__mock.phone11(); window.__mock.hangList = true; });
+    await settled(page);
+    check('a list that never comes: the camera that is there', (await id(page)) === 'back-uw' && (await alive(page)) === 1, await id(page));
+    await page.context().close();
+
+    page = await open(browser);
+    check('a phone that answers with the right camera: opened once, no list', (await id(page)) === 'back-triple' && (await gums(page)) === 1 && !(await page.evaluate(() => window.__mock.lists)), (await id(page)) + ', openings: ' + (await gums(page)));
+    await page.context().close();
+  });
+
+  await part('T167', async () => {
+    console.log('T167 iOS ends its graphics process: the camera goes down together with WebGL');
+    page = await open(browser);
+    await setMode(page, 'portrait');
+    await page.waitForFunction(() => window.__cam.live && window.__cam.live.view.frames > 3, null, { timeout: 20000 });
+    before = await opens(page);
+    await page.evaluate(() => {
+      document.getElementById('fx').getContext('webgl2').getExtension('WEBGL_lose_context').loseContext();
+      window.__mock.mute(true);
+    });
+    const from = Date.now();
+    await page.waitForFunction((n) => window.__mock.asked.filter((a) => a.how === 'open').length > n, before, { timeout: 8000 }).catch(() => {});
+    const took = Date.now() - from;
+    check('the camera is opened again at once', took < 2000, took + ' ms');
+    await settled(page);
+    await page.waitForTimeout(3500);
+    check('once, and it delivers', (await opens(page)) === before + 1 && (await page.evaluate(() => window.__cam.camera.delivers)), String((await opens(page)) - before));
+    await page.waitForFunction(() => window.__cam.live && window.__cam.live.view.frames > 3 && !document.getElementById('fx').hidden, null, { timeout: 15000 }).catch(() => {});
+    check('the live blur is back as well', await page.evaluate(() => !!window.__cam.live && !document.getElementById('fx').hidden));
+    const errors = page.errors.filter((e) => !/CONTEXT_LOST_WEBGL|context was lost|loseContext/i.test(e));
+    check('no console errors', errors.length === 0, errors.join(' | '));
+    await page.context().close();
+  });
 } finally {
   await browser.close(); stopServer();
 }

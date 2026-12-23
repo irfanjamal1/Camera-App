@@ -80,6 +80,7 @@ try {
     await dump(page, r.rec.id, 'out-t18-up.jpg');
     const c = await compareWithScene(page, r.rec.id, 3600, r.x, -150);
     console.log('  ', JSON.stringify(c));
+    check('width matches the angle turned there too', Math.abs(c.w - c.expect) < c.expect * 0.02, c.w + ' vs ' + c.expect);
     joined('aimed up by 9 degrees', c, 4, 8); // such a picture leans by a degree or two, which blurs the comparison; torn places count 24
     whole(c);
   }

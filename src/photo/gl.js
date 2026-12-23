@@ -1,6 +1,6 @@
 // Small WebGL2 layer for image processing: full-screen passes from textures into textures.
 //
-// Rules it follows for WebKit (read in its source, see CLAUDE.md):
+// Rules it follows for WebKit (read in its source):
 // - camera frames enter through texImage2D(RGBA8) only; every other form is copied by the processor
 // - a new texture is cleared before anything else touches it, or it is zero-filled row by row
 // - one texture per pyramid level, no mipmaps; nothing ever waits for the graphics processor
@@ -37,6 +37,7 @@ export class Gpu {
   constructor(canvas) {
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
     if (!gl) throw new Error('no WebGL2');
+    if (gl.isContextLost()) throw fatal('graphics context lost'); // from the start (WebKit bug 303827): a new worker may get a good one
     if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) throw new Error('no half-float targets');
     /** @type {WebGL2RenderingContext} */
     this.gl = gl;

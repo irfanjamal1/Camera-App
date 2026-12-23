@@ -339,9 +339,9 @@ async function recover() {
 /** @returns {Promise<boolean>} true when the recording is in the gallery now */
 async function bringBack(info, take, ours) {
   const expired = Date.now() - info.created > store.TTL_MS;
-  if (expired || (await store.get(info.uid))) {
-    await drop(take); // the gallery has it, only its pieces were not gone yet
-    return false;
+  if (expired || store.wasDeleted(info.uid) || (await store.has(info.uid))) {
+    await drop(take); // the gallery has it, or the user has deleted it: only its pieces were not gone yet
+    return false; // when the gallery cannot say, has() throws: an enhanced version there must not be overwritten
   }
   const tries = info.tries || 0;
   if (tries >= LIMITS.tries) throw new Error('given up after ' + tries + ' attempts');

@@ -92,6 +92,25 @@ async function moment() {
   check('no console errors', page.errors.length === 0, page.errors.join(' | '));
   await page.context().close();
 
+  // A slow line: the new build is still being downloaded when the wait for it ends.
+  page = await start({ init: madeUp });
+  await page.evaluate(() => {
+    window.__mine = true;
+    window.__sw.reg.installing = new EventTarget();
+    const real = window.setTimeout;
+    window.setTimeout = (f, ms, ...a) => real(f, ms === 20000 ? 300 : ms, ...a);
+    return window.__cam.checkForUpdate();
+  });
+  await click(page, 'update');
+  const told = await page.waitForFunction(() => !document.getElementById('toast').hidden && /still downloading/.test(document.getElementById('toast').textContent), null, { timeout: 5000 }).then(() => true, () => false);
+  s = await now(page);
+  check('on a slow line it says that the download goes on, and the button comes back', told && s.here && s.asked === 0 && /^Update ready/.test(s.button), JSON.stringify([told, s]));
+  await page.evaluate(() => { window.__sw.reg.installing = null; });
+  await offer(page);
+  gone = await goes(page, () => click(page, 'update'));
+  check('once it is there, the next tap loads it', gone, JSON.stringify(await now(page)));
+  await page.context().close();
+
   page = await start(); // no service worker at all
   await page.evaluate(() => window.__cam.app.set('timer', 3));
   await offer(page);

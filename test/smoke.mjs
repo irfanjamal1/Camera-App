@@ -21,3 +21,4 @@ console.log('record', JSON.stringify(rec));
 console.log('csp', await page.evaluate(() => JSON.stringify(window.__csp)));
 console.log('errors', errors.length);
 await browser.close(); stopServer();
+process.exit(errors.length ? 1 : 0);

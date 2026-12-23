@@ -110,14 +110,29 @@ if (wanted('job')) {
   check('an encoder that is taken away six times in a long film', whole(r, 450) && r.stats.encoderErrors === 6, brief(r));
 
   blob = film(150);
-  let busy = 0, held = null;
-  const using = (ms) => ({ hold: () => (performance.now() < busy ? wait(100) : null), onProgress(share) { if (share > 0.4 && !busy) { busy = performance.now() + ms; setTimeout(() => (held = [seen.open, VideoDecoder.open, VideoEncoder.open]), ms - 200); } } });
+  /** From 40 % on the camera is needed for so long, counted from the first question. held: what was open at the last one. */
+  let held = null;
+  const using = (ms) => {
+    let on = false, over = false, from = 0;
+    held = null;
+    return {
+      onProgress: (share) => { on = on || share > 0.4; },
+      hold() {
+        if (!on || over) return null;
+        held = String([seen.open, VideoDecoder.open, VideoEncoder.open]);
+        over = performance.now() - (from = from || performance.now()) > ms;
+        return over ? null : wait(100);
+      },
+    };
+  };
   r = await job(blob, using(1500));
-  check('a short wait for the camera costs no new start', whole(r, 150) && seen.contexts === 1 && String(held) === '1,1,1', brief(r) + held);
+  check('a short wait for the camera costs no new start', whole(r, 150) && seen.contexts === 1 && held === '1,1,1', brief(r) + held);
   blob = film(150);
-  busy = 0;
-  r = await job(blob, using(4500));
-  check('a long one gives graphics memory and codecs back, and nothing is missing', whole(r, 150) && seen.contexts === 2 && String(held) === '0,0,0', brief(r) + held);
+  r = await job(blob, using(6000));
+  check('a long one gives graphics memory and codecs back, and nothing is missing', whole(r, 150) && seen.contexts === 2 && held === '0,0,0', brief(r) + held);
+  blob = film(60, { size: [2560, 1440] });
+  r = await job(blob, using(1500));
+  check('a video above Full HD gives them back at once, so they do not lie beside a photo', whole(r, 60) && seen.contexts === 2 && held === '0,0,0', brief(r) + held);
 
   /** How far the picture still sways, in pixels: the way of the finished film around its mean over a second. */
   const sway = async (fps) => {
@@ -145,7 +160,7 @@ if (wanted('row')) {
   const until = async (f) => { for (let i = 0; i < 500 && !f(); i++) await new Promise((r) => timer(r, 20)); };
   const starts = () => JSON.parse(notes.get('cam.enhance') || '[]').map((x) => x.uid + x.starts).join();
   const result = { blob: 'new', first: { width: 9, height: 16 }, stats: { frames: 1, total: 1, crop: 0 } };
-  const fresh = () => Object.assign(ui, { video: { uid: 'a', type: 'video', blob: 'old', original: null }, unread: 0, asked: 0, told: [] });
+  const fresh = () => Object.assign(ui, { video: { uid: 'a', type: 'video', blob: 'old', original: null }, unread: 0, asked: 0, told: [], written: null, thumb: 'thumb', drawing: false });
   let idle = false, begun = 0, end;
   const p = await page(1, () => idle);
 
@@ -167,9 +182,21 @@ if (wanted('row')) {
 
   p.view();
   ui.unread = 5;
+  let landed;
+  ui.written = new Promise((f) => (landed = f));
   end();
+  await until(() => ui.video.original);
+  await pause(1000);
+  check('until the new file is on the disk the job stays noted, and the row already offers both', starts() === 'a1' && p.row.says === 'Original|Enhanced|Undo', starts() + ' ' + p.row.says);
+  landed();
   await until(() => !notes.size);
   check('the disk is busy at the end: the finished video waits for it', ui.video.blob === 'new' && ui.video.original === 'old' && ui.asked === 6 && ui.told.length === 1 && !notes.size, say([ui.video, ui.asked, ui.told, starts()]));
+  fresh();
+  ui.work = async ({ onProgress }) => { ui.unread = 1e9; for (let i = 1; i <= 10; i++) (onProgress(i / 10), await pause(100)); ui.unread = 0; return result; };
+  p.view();
+  p.row.tap('Enhance');
+  await until(() => !notes.size);
+  check('a long recording is written meanwhile: the job goes on', ui.video.blob === 'new', say([ui.video, ui.told]));
   fresh();
   ui.work = async () => ((ui.unread = 1e9), result);
   p.view();
@@ -182,6 +209,27 @@ if (wanted('row')) {
   p.row.tap('Enhance');
   await until(() => ui.told.length);
   check('a disk that never answers: it says so in the end', ui.video.blob === 'old' && ui.asked < 90 && String(ui.told) === 'Enhancing did not work. The video is unchanged.', say([ui.asked, ui.told]));
+  fresh();
+  ui.work = async () => result;
+  ui.written = new Promise((f) => (landed = f));
+  p.view();
+  p.row.tap('Enhance');
+  await until(() => ui.video.original);
+  p.row.tap('Undo');
+  await until(() => !ui.video.original);
+  await pause(200);
+  check('Undo while the new file is still being written ends the job too', ui.video.blob === 'old' && p.row.says === 'Enhance' && !notes.size, say([ui.video, starts()]) + p.row.says);
+  landed();
+  await pause(1000);
+  fresh();
+  ui.thumb = new Promise((f) => (landed = f));
+  p.view();
+  p.row.tap('Enhance');
+  await until(() => ui.drawing);
+  p.row.tap('Cancel');
+  landed('thumb');
+  await pause(1000);
+  check('Cancel at the very end, while the small picture is drawn: the old one stays', ui.video.blob === 'old' && !ui.asked && p.row.says === 'Enhance', say([ui.video, ui.asked]) + p.row.says);
   performance.now = clock;
   globalThis.setTimeout = timer;
 }
@@ -210,6 +258,7 @@ try {
     check('no border: never beyond the picture, never dark at the rim', b.beyond < 0.01 && b.edge > 80 && b.zoom <= 1 / 0.9 + 1e-6, say([b.beyond, b.edge, b.zoom]));
     check('brightness does not flicker', b.flicker < 1, say([a.flicker, b.flicker]));
     const hue = ([r, g, l]) => (Math.atan2(1.7321 * (g - l), 2 * r - g - l) * 180) / Math.PI;
+    check('white stays white', b.white > a.white - 4, say([a.white, b.white]));
     check('colours keep their hue', near(hue(a.rgb), hue(b.rgb), 4), say([a.rgb, b.rgb]));
     check('every picture is there, at its own time', b.pictures === 75 && b.lost === 0 && b.w === a.w && b.h === a.h && near(a.duration, b.duration, 0.001) && b.times.every((x, i) => near(x, a.times[i], 0.0005)), say({ pictures: b.pictures, duration: [a.duration, b.duration] }));
     check('the sound is the same, byte for byte, at the same place', !!a.sound && a.sound.hash === b.sound.hash && a.sound.samples === b.sound.samples && near(a.sound.first, b.sound.first, 1e-4) && near(a.sound.last, b.sound.last, 1e-4), say([a.sound, b.sound]));
@@ -223,6 +272,12 @@ try {
     check('what drives past leaves no trace and stays whole', d.trail < c.trail + 2 && d.inside < c.inside + 2, say({ before: [c.trail, c.inside], after: [d.trail, d.inside] }));
     const all = await trip({ range: [50, 100] });
     check('(the ruler does see ghosts once everything is averaged)', all.trail > c.trail + 8, say([all.trail, all.inside]));
+
+    const fast = await lab(async (T) => {
+      const pass = 137, film = await T.record({ n: 16, pass }), r = await T.run(film, { tone: false, steady: false });
+      return [(await T.look(film, { pass })).off, (await T.look(r.blob, { pass })).off];
+    });
+    check('what passes by faster than the search reaches does not smear', fast[0] < 15 && fast[1] < fast[0] + 4, say(fast)); // 28 and more for both: a picture was lost, and the ruler is out of step
 
     console.log('E4 when the system interferes');
     const gone = await lab(async (T) => {

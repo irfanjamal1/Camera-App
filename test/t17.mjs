@@ -136,7 +136,7 @@ async function files() {
   const shift = [moved(out.times, raw.times), moved(out.soundTimes, raw.soundTimes)];
   check('pictures move by less than 46 ms, the sound does not', shift[0] < 46 && shift[1] < 2, shift.map((x) => x.toFixed(1)).join(' and ') + ' ms');
   const steps = { type: 'audio', format: 'mp4a', timescale: 48000, delay: 0, mediaTime: 0, n: 6, dts: [0, 1024, 2048, 2040, 3064, 4088], dur: [1024, 1024, -8, 1024, 1024, 0], off: [], size: [] };
-  const ends = passthroughAudio(null, steps).dur.map((s => (d) => (s += d))(0));
+  const ends = passthroughAudio(steps).dur.map((s => (d) => (s += d))(0));
   check('a step back in the sound times does not push the rest away from the picture', String(ends) === '1024,2048,2049,3064,4088,5112', String(ends));
   check('a phone held upright stays upright', raw.matrix === out.matrix && r.shown.w === 360 && r.shown.h === 640 && r.shown.n.every((n, i, a) => n <= [2, 22, 42, 54][i] && (!i || n > a[i - 1])), JSON.stringify(r.shown)); // a busy machine paints late, so a picture may be older than its time
   check('the date is there', near(out.created, raw.created || made, 1000) && out.created > 0, out.created);
@@ -308,6 +308,27 @@ async function app() {
   const p = await videoProbe(page, r.id, [MARK.red, [1 - MARK.red[0], MARK.red[1]], MARK.green]);
   check('iOS takes the graphics memory away: the recording ends there and is kept', webgl && r.pictures > 15 && r.sound > 40 && !(await ui()).busy, JSON.stringify([webgl, r.pictures, r.sound]));
   check('front picture upright, not mirrored, right colours', color.isRed(p.px[0]) && !color.isRed(p.px[1]) && color.isGreen(p.px[2]), JSON.stringify(p.px));
+
+  await shutter(page);
+  await recording();
+  await page.waitForTimeout(2200);
+  const said = await page.evaluate(() => { // an alarm or a call
+    const track = window.__mic.streams.at(-1).getAudioTracks()[0];
+    Object.defineProperty(track, 'muted', { value: true, configurable: true });
+    track.dispatchEvent(new Event('mute'));
+    const text = document.getElementById('toast').textContent;
+    delete track.muted;
+    return [text, !!window.__cam.session];
+  });
+  r = await newest(5);
+  check('the microphone is interrupted: the recording ends there, says so and is kept', /microphone was interrupted/.test(said[0]) && !said[1] && r.pictures > 15 && r.sound > 40, JSON.stringify([said, r.pictures, r.sound]));
+  await shutter(page);
+  await recording();
+  await page.waitForTimeout(2200);
+  const still = await page.evaluate(() => !!window.__cam.session);
+  await shutter(page);
+  r = await newest(6);
+  check('the next recording is not affected', still && r.pictures > 15 && r.sound > 40, JSON.stringify([still, r.pictures, r.sound]));
   await setMode(page, 'photo');
   check('back in Photo the microphone is closed', (await live()) === 0);
 

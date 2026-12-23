@@ -14,7 +14,14 @@ const FAULTS = `(() => {
   let gl = null, draws = 0, textures = 0, most = 0, frames = 0;
   const P = WebGL2RenderingContext.prototype, C = OffscreenCanvas.prototype, V = VideoFrame.prototype;
   const wrap = (o, name, make) => { const real = o[name]; o[name] = make(real); };
-  wrap(C, 'getContext', (real) => function (type, o) { const c = real.call(this, type, o); if (type === 'webgl2') gl = c; return c; });
+  // From the address of the worker: ?none, a phone without WebGL2 in workers; ?lost, a graphics context that is lost from the start.
+  wrap(C, 'getContext', (real) => function (type, o) {
+    if (type === 'webgl2' && location.search === '?none') return null;
+    const c = real.call(this, type, o);
+    if (type === 'webgl2') gl = c;
+    if (type === 'webgl2' && location.search === '?lost') c.getExtension('WEBGL_lose_context').loseContext();
+    return c;
+  });
   wrap(P, 'createTexture', (real) => function () { textures++; most = Math.max(most, textures); return real.call(this); });
   wrap(P, 'deleteTexture', (real) => function (t) { textures--; return real.call(this, t); });
   wrap(P, 'getError', (real) => function () { return f.error || real.call(this); });
@@ -49,6 +56,8 @@ const FAULTS = `(() => {
 const LAB = `
 import { Engine } from '/app/src/engine.js';
 const video = document.querySelector('video');
+// Off the screen: while the emulated graphics is busy with a photo, the browser piles up pictures of the preview, gigabytes of them.
+video.style.display = 'none';
 const line = new BroadcastChannel('faults');
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (f, ms = 8000) => { const t = performance.now(); while (!f()) { if (performance.now() - t > ms) return false; await wait(15); } return true; };
@@ -213,6 +222,16 @@ await group('pictures', async (page) => {
     check(name + ': right brightness', !d.error && d.mean < near, j(d));
   }
   check('the thumbnail is 360 pixels long', r['photo full'].thumb === 360 && r['plain full'].thumb === 360, j([r['photo full'], r['plain full']]));
+  const sky = await page.evaluate(async () => {
+    const { filterMatrix } = await import('/app/src/frame.js');
+    const pale = await lab.scene(960, 1280, (x, w, h) => { const g = x.createLinearGradient(0, 0, 0, h); g.addColorStop(0, 'rgb(110,110,110)'); g.addColorStop(1, 'rgb(250,250,250)'); x.fillStyle = g; x.fillRect(0, 0, w, h); });
+    await lab.camera({ image: pale });
+    lab.now.colour(lab.video);
+    await lab.wait(300);
+    const q = await lab.end(lab.shoot({ matrix: filterMatrix('sepia', 1.5), most: 2 }));
+    return q.error || q.info.match;
+  });
+  check('a filter that turns half of the picture white: not taken for another picture', sky > 0.9, j(sky));
 });
 
 await group('tones', async (page) => {
@@ -283,6 +302,52 @@ await group('noise and motion', async (page) => {
   check('something moving keeps its shape', r.bar && Math.abs(r.bar[1] - 0.08) < 0.012, j(r));
 });
 
+// A quiet wall, and below it something large that is 260 pixels further in every frame: more than the search reaches.
+await group('fast and near', async (page) => {
+  await start(page);
+  const r = await page.evaluate(async () => {
+    const [W, H, STEP, TURN] = [960, 1280, 260, 4680];
+    let seed = 7;
+    const some = (n) => Math.floor(((seed = (seed * 48271) % 2147483647) / 2147483647) * n);
+    const long = await lab.scene(TURN + W, H, (x, w) => {
+      x.fillStyle = 'rgb(150,150,150)';
+      x.fillRect(0, 0, w, H);
+      for (let i = 0; i < 1500; i++) {
+        const v = 110 + some(81);
+        x.fillStyle = `rgb(${v},${v},${v})`;
+        x.fillRect(some(5600), 320 + some(940), 30 + some(120), 30 + some(120));
+      }
+    });
+    let at = 0;
+    await lab.camera({ noise: 9, pan: { image: long, speed: STEP * 30, get x() { return at; }, set x(v) { at = v > TURN ? 0 : Math.round(v); } } });
+    lab.now.colour(lab.video);
+    await lab.wait(300);
+    const shot = lab.shoot({ most: 4, proof: false });
+    const before = await lab.pixels(lab.seen());
+    const q = await lab.end(shot);
+    if (q.error) return q;
+    const made = await lab.pixels(q.blob);
+    /** How well the edges below the wall agree. */
+    const like = (a, b) => {
+      let ab = 0, aa = 0, bb = 0;
+      for (let y = 340; y < H - 5; y += 5) for (let x = 5; x < W - 5; x += 5) {
+        const i = (y * W + x) * 4 + 1, k = i + (W + 1) * 8;
+        const u = a.data[i] - a.data[k], v = b.data[i] - b.data[k];
+        ab += u * v; aa += u * u; bb += v * v;
+      }
+      return ab / Math.sqrt(aa * bb);
+    };
+    // The sharpest of the first frames is the one that counts, so any of the places will do, but only one.
+    const c = Object.assign(document.createElement('canvas'), { width: W, height: H });
+    const x = c.getContext('2d', { willReadFrequently: true });
+    const fits = [];
+    for (let to = 0; to <= TURN; to += STEP) { x.drawImage(long, -to, 0); fits.push(+like(x.getImageData(0, 0, W, H), made).toFixed(3)); }
+    return { frames: q.info.frames, grain: q.info.grain, fit: Math.max(...fits), fits, wall: [lab.noise(before, 0.45, 0.1), lab.noise(made, 0.45, 0.1)] };
+  });
+  check('something near flies past: one moment of it, not several on top of each other', !r.error && r.frames > 1 && r.fit > 0.87, j(r));
+  check('and the wall behind it is as clean as ever', !r.error && r.wall[1] < 0.3 * r.wall[0], j(r));
+});
+
 await group('file', async (page) => {
   await start(page);
   const r = await page.evaluate(async () => {
@@ -351,7 +416,8 @@ await group('several at once', async (page) => {
     const colour = (v) => lab.scene(960, 1280, (x, w, h) => { x.fillStyle = v; x.fillRect(0, 0, w, h); x.fillStyle = '#888'; for (let i = 0; i < 40; i++) x.fillRect((i * 97) % w, (i * 211) % h, 60, 40); x.fillStyle = v; x.fillRect(w * 0.4, h * 0.4, w * 0.2, h * 0.2); });
     const red = await colour('#a03030');
     const green = await colour('#30a030');
-    await lab.camera({ image: red });
+    // Few pictures a second in this group: while the emulated graphics is busy, those that nobody takes pile up in the memory.
+    await lab.camera({ image: red, maxFps: 12 });
     lab.now.colour(lab.video);
     await lab.wait(300);
     const a = lab.shoot(); await a.taken;
@@ -372,7 +438,7 @@ await group('several at once', async (page) => {
     lab.fault({ set: { slow: 0 } });
     // Merging that cannot keep up: frames must not pile up in memory.
     lab.now.patience = 15;
-    await lab.camera({ image: red, w: 4032, h: 3024, maxFps: 12 });
+    await lab.camera({ image: red, w: 4032, h: 3024, maxFps: 5 });
     await lab.wait(300);
     lab.fault({ set: { slow: 25 } });
     const s = lab.shoot({ most: 12, least: 12, span: 4000 });
@@ -475,6 +541,15 @@ await group('start', async (page) => {
     out.again = await lab.now.start();
     mark({ strikes: 2, build: 'older' }); lab.engine();
     out.newer = [lab.now.strikes, lab.now.trusted];
+    // The first graphics context is lost from the start (WebKit bug 303827). The next worker may get a good one.
+    lab.engine({ url: '/app/test/out/engine-worker-faults.js?lost' });
+    out.lost = [await lab.now.start(), lab.now.why];
+    lab.now.url = '/app/test/out/engine-worker.js';
+    lab.now.colour(lab.video);
+    out.lost.push(await lab.until(() => lab.now.ready, 8000));
+    // No WebGL2 in workers, as on iOS 16. This one last: the page remembers it.
+    lab.engine({ url: '/app/test/out/engine-worker-faults.js?none' });
+    out.never = [lab.Engine.supported, await lab.now.start(), lab.Engine.supported, await lab.now.start(), lab.now.why];
     return out;
   });
   check('worker file missing: refused politely', r.missing === false && r.none === null, j(r));
@@ -485,6 +560,8 @@ await group('start', async (page) => {
   check('killed once while merging: goes on, not trusted; forgotten after nine good photos', j(r.once) === '[1,false,true]' && j(r.forgiven) === '[0,true]', j([r.once, r.forgiven]));
   check('killed twice: off, until it is switched on again', j(r.twice) === '[2,false]' && r.again === true, j([r.twice, r.again]));
   check('a new version starts without a record', j(r.newer) === '[0,false]', j(r.newer));
+  check('graphics context lost from the start: said so, and tried again', j(r.lost) === '[false,"graphics context lost",true]', j(r.lost));
+  check('a phone without WebGL2 in workers: not offered any more', j(r.never) === '[true,false,false,false,"no WebGL2"]', j(r.never));
 });
 
 await group('lost context, hang, crash', async (page) => {
@@ -575,6 +652,7 @@ await group('wrong without an error', async (page) => {
   });
   for (const [name, v] of Object.entries(r)) {
     if (/afterwards/.test(name)) check(name + ': works again', v === 'fine', v);
+    else if (/png$/.test(name)) check(name + ': a photo all the same (WebKit bug 335617)', /^a picture/.test(v), v);
     else check(name + ': no photo rather than a wrong one', !/^a picture/.test(v), v);
   }
 });

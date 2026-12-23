@@ -45,13 +45,17 @@ const state = settings.load();
 const frozen = new Freeze($('freeze'), video, () => (fxRun && !fx.hidden && !fxRun.view.engine.lost ? fxRun.view : null));
 const camera = new Camera(video, {
   onLost: () => onCameraLost(),
-  onMute: () => reviveCamera(3000),
+  onMute: () => {
+    if (!document.hidden) mutedAt = performance.now();
+    if (!hurry()) reviveCamera(3000);
+  },
   onUnmute: () => cameraBack(),
   onLate: (e) => (e ? showStart(e) : openCamera(true)),
   onZoom: () => zoomArrived(),
 });
-const engine = new Engine({ log, url: photoWorker, build: document.body.dataset.rev || '' });
-const portraits = new Portraits({ log, build: document.body.dataset.rev || '', onChange: () => subjectTap.sync() });
+const engine = new Engine({ log, url: photoWorker, build: document.body.dataset.rev || '', onLost: graphicsLost });
+const portraits = new Portraits({ log, build: document.body.dataset.rev || '', onChange: () => subjectTap.sync(), onLost: graphicsLost });
+document.addEventListener('webglcontextlost', graphicsLost, true); // of the live effect
 
 let shot = null; // the last photo, while the engine still collects frames for it
 let busy = false; // a frame is being acquired, or a recorder is starting (never: "being saved")
@@ -68,6 +72,10 @@ let levelArmed = false;
 let nativeOpen = false; // the iOS capture sheet (System mode) is on screen and owns the camera
 let reviveTimer = 0;
 let reviveTries = 0;
+let mutedAt = -Infinity; // when the camera was interrupted last, with the app on the screen
+let lostAt = -Infinity; // when a graphics context was lost last
+let hurriedAt = -Infinity; // see hurry()
+let backAt = -Infinity; // when the app came back to the screen last
 
 const PHOTO_FAMILY = ['photo', 'portrait', 'night'];
 const VIDEO_KIND = ['video', 'cinematic', 'slomo', 'lapse'];
@@ -113,7 +121,8 @@ let openedAt = 0; // when that was; changing the size of a running camera does n
 let tapWaiting = 0; // time of a tap for a photo that came while the camera was still opening
 let settling = null; // the camera (its track) whose exposure that tap is waiting for
 
-async function openCamera(force = false) {
+/** @param {boolean} [hurried] nobody has to be told when it fails: another try follows */
+async function openCamera(force = false, hurried = false) {
   use.resting = 0;
   const spec = streamSpec();
   const same =
@@ -138,6 +147,10 @@ async function openCamera(force = false) {
     } catch (e) {
       if (e && e.message === 'Superseded') return false;
       log('open failed', e);
+      if (hurried && !['NotAllowedError', 'SecurityError'].includes(e && e.name)) {
+        reviveCamera(3000);
+        return false;
+      }
       dropTap();
       showStart(e);
       return false;
@@ -149,7 +162,8 @@ async function openCamera(force = false) {
     // A lens picked by name decides which way we face, so the flip button always flips.
     if (camera.usedDevice) state.facing = camera.front ? 'user' : 'environment';
     opened = { facing: state.facing, deviceId: state.deviceId };
-    if (streamSpec().width !== spec.width) return openCamera(); // it turned out to be the front camera, which has a limit on some phones
+    // It turned out to be the front camera, which has limits. After a flip in the meantime the right request is waiting already.
+    if (streamSpec().width !== spec.width) return camera.queued ? false : openCamera();
     if (state.wbLock && camera.canLockWb) {
       // Right after the start the automatic has not found the colours yet, and those would be the ones to stay.
       const track = camera.track;
@@ -210,10 +224,10 @@ function dropTap() {
 }
 
 function afterCameraReady() {
-  // A choice the current camera cannot deliver (e.g. 4K or 60 fps on the front camera) is replaced
-  // by what it can, so the controls always show what is really being recorded.
+  // A choice the current camera cannot deliver (e.g. 60 fps on the front camera) is replaced by what it can,
+  // so the controls always show what is really being recorded. 4K is only left out for as long as the front camera is on.
   const resOpts = videoResOptions();
-  if (!resOpts.includes(state.videoRes)) state.videoRes = resOpts[resOpts.length - 1];
+  if (!camera.front && !resOpts.includes(state.videoRes)) state.videoRes = resOpts[resOpts.length - 1];
   if (!videoFpsOptions().includes(state.videoFps)) state.videoFps = 30;
   layout();
   applyPreview();
@@ -247,22 +261,49 @@ function cameraBack() {
 /**
  * Make sure the camera is really delivering pictures when the viewfinder is on screen. iOS can leave
  * a stream muted or ended after an interruption (a call, Siri, the system capture sheet).
+ * @param {boolean} [hurried] see hurry()
  */
-function reviveCamera(delay = 0) {
+function reviveCamera(delay = 0, hurried = false) {
   clearTimeout(reviveTimer);
   reviveTimer = setTimeout(() => {
     if (document.hidden || !started || camera.opening || nativeOpen || use.resting) return;
     if (!$('start').hidden) return; // waiting for the user on the permission screen
     const t = camera.track;
     if (camera.delivers) return cameraBack();
-    if (busy || session || galleryOpen() || settingsOpen()) {
+    if (busy || session || (!hurried && (galleryOpen() || settingsOpen()))) {
       reviveCamera(1500); // not now: never pull the camera out from under a capture
       return;
     }
-    reviveTries++;
+    if (!hurried) reviveTries++;
     log('reviving camera', { try: reviveTries, state: t ? t.readyState : 'none', muted: !!(t && t.muted) });
-    openCamera(true); // checks again by itself if the new stream is still interrupted
+    openCamera(true, hurried); // checks again by itself if the new stream is still interrupted
   }, delay);
+}
+
+const TOGETHER_MS = 3000;
+const HURRY_AGAIN_MS = 30000;
+
+/**
+ * On iOS the camera, every canvas and WebGL live in one process. When iOS ends it, for its memory say, the camera is
+ * interrupted and graphics contexts are lost at the same moment, and nobody else has the camera: it is opened again at
+ * once, but only once. A call or another app interrupts the camera alone, and that may take a while.
+ * @returns {boolean} the camera is being opened again
+ */
+function hurry() {
+  const now = performance.now();
+  const { track } = camera;
+  if (!track || !track.muted || document.hidden || nativeOpen || now - lostAt > TOGETHER_MS || now - hurriedAt < HURRY_AGAIN_MS) return false;
+  hurriedAt = now;
+  log('the camera went down together with the graphics');
+  reviveCamera(250, true); // it may come back by itself
+  return true;
+}
+
+function graphicsLost() {
+  // Usual in the background, and what was lost there is reported when the app is back.
+  if (document.hidden || performance.now() - backAt < TOGETHER_MS) return;
+  lostAt = performance.now();
+  hurry();
 }
 
 function showStart(e) {
@@ -330,7 +371,6 @@ function checkUse() {
     endShot();
     frozen.hold(0); // no time limit: nobody sees it, or the hint says what it is
     stopLoops();
-    levelEl.hidden = true;
     if (!use.covered) showHint(RESTING);
     camera.stop();
   }
@@ -576,7 +616,7 @@ function renderTop() {
     const res = videoResOptions();
     const fps = videoFpsOptions();
     items.push(
-      ctl('res', state.videoRes === '2160' ? '4K' : state.videoRes === '1080' ? 'HD' : '720p', null, {
+      ctl('res', { 2160: '4K', 1080: 'HD' }[videoResNow()] || '720p', null, {
         aria: 'Resolution',
         tap: () => {
           cycle('videoRes', res);
@@ -645,13 +685,16 @@ function renderTop() {
   if (items.length !== top.children.length || items.some((n, i) => n !== top.children[i])) top.replaceChildren(...items);
 }
 
+/** The resolution of a film made now: the front camera has Full HD at most, see streamSpec(). The setting stays for the other one. */
+const videoResNow = () => (camera.front && state.videoRes === '2160' ? '1080' : state.videoRes);
+
 function videoResOptions() {
   const c = camera.caps || {};
   const mw = Math.max((c.width && c.width.max) || 0, (c.height && c.height.max) || 0);
   const mh = Math.min((c.width && c.width.max) || 0, (c.height && c.height.max) || 0);
   const out = ['720'];
   if (!mw || mw >= 1920) out.push('1080');
-  if (mw >= 3840 && mh >= 2160) out.push('2160');
+  if (mw >= 3840 && mh >= 2160 && !camera.front) out.push('2160'); // the front camera: see streamSpec()
   return out;
 }
 
@@ -1019,6 +1062,7 @@ function stopLoops() {
   stopLookout();
   stopFx();
   level.rest(true);
+  levelEl.hidden = true; // it would stand still
   mic.close(document.hidden ? 0 : 1200); // a new resolution or the other camera wants it back in a moment
 }
 
@@ -1114,6 +1158,12 @@ async function startFx() {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       if (!vw || !vh) return;
+      if (portraying && state.mode === 'portrait') {
+        // The plain live picture meanwhile: this effect holds a whole camera frame, 49 MB at 12 MP.
+        if (!fx.hidden) view.rest();
+        fx.hidden = true;
+        return;
+      }
       const { crop, size } = fxFrame(run, vw, vh);
       const mirror = state.mode === 'cinematic' && camera.front && state.mirrorFront;
       if (!view.draw(video, crop, size, { mirror, blur: fxBlur(), patient: run.locked })) return;
@@ -1259,14 +1309,15 @@ const APP = 'Camera ' + (document.body.dataset.build || '').split(' ')[0];
 /**
  * A JPEG with its capture date, and a thumbnail. In the worker when there is one: on the page, encoding holds up everything.
  * @param {boolean} here on the page all the same: the worker is slow, not yet proven, or the app is being left
+ * @param {(blob: Blob, w: number, h: number, from?: HTMLCanvasElement) => Promise<boolean>} lost is this file black although the picture was not? See develop()
  */
-async function encodePhoto(canvas, meta, here = false) {
+async function encodePhoto(canvas, meta, here = false, lost = async () => false) {
   const size = { w: canvas.width, h: canvas.height };
   if (engine.ready && !here) {
     const made = await soon(engine.encode(canvas, { quality: state.jpegQ, meta }).catch((e) => log('engine encode', e)), PATIENCE_MS);
-    if (made) return { ...made, ...size };
+    if (made && !(await lost(made.blob, size.w, size.h))) return { ...made, ...size };
   }
-  const plain = await jpegOf(canvas);
+  const plain = await jpegOf(canvas, lost);
   const thumb = await makeThumb(canvas, size.w, size.h).catch((e) => (log('thumbnail', e), null)); // the gallery then shows the photo itself
   return { blob: await dated(plain, meta), thumb, ...size };
 }
@@ -1275,19 +1326,39 @@ async function encodePhoto(canvas, meta, here = false) {
  * The canvas as a file, written by the page. When memory is short, or in the background, iOS can hand out a black picture of one
  * pixel without an error (the workers look for it too, see jpeg() there): then once more, as soon as the app is on the screen.
  */
-async function jpegOf(canvas) {
+async function jpegOf(canvas, lost) {
   const { width: w, height: h } = canvas;
   for (let again = true; ; again = false) {
     const blob = await withTimeout(canvasToBlob(canvas, 'image/jpeg', state.jpegQ), 15000, 'Encoding the photo');
     const size = await jpegSize(blob); // null: not a JPEG, but still a picture (WebKit bug 335617)
-    if (blob.size >= 100 + (w * h) / 2000 && (!size || (size.w === w && size.h === h))) return blob;
+    if (blob.size >= 100 + (w * h) / 2000 && (!size || (size.w === w && size.h === h)) && !(await lost(blob, w, h, canvas))) return blob;
     log('the photo came out wrong', { bytes: blob.size, ...size });
     if (again) {
       await onScreen();
       await sleep(250);
     }
     // When iOS has ended its graphics process, the canvas itself is black by now, and the next file would be as well.
-    if (!again || !graySquare(canvas, w, h).some((v) => v > 0)) throw new Error('Could not encode image');
+    if (empty(canvas)) throw lostPicture();
+    if (!again) throw new Error('Could not encode image');
+  }
+}
+
+const lostPicture = () => Object.assign(new Error('the phone ran short of memory and dropped the picture. Please take it again'), { lost: true });
+
+/** Nothing in it at all, or everything black. */
+const empty = (canvas) => !graySquare(canvas, canvas.width, canvas.height, 256).some((v) => v > 0);
+
+/** Is this photo black all over? The size of the file rules it out for nearly every photo: one colour takes 4 bytes for 16 x 16 pixels. */
+async function isBlack(blob, w, h, from) {
+  if (blob.size > (w * h) / 32) return false;
+  try {
+    const picture = await withTimeout(createImageBitmap(blob), 5000, 'Looking at the photo');
+    const black = !graySquare(picture, picture.width, picture.height, 256).some((v) => v > 2);
+    picture.close();
+    return black;
+  } catch (e) {
+    log('looking at the photo', e);
+    return !from || empty(from); // a good photo is not given up because it could not be looked at
   }
 }
 
@@ -1320,7 +1391,20 @@ function develop(canvas, mode, o = {}) {
   const created = o.created || Date.now();
   const meta = { created, software: APP, scene: SCENE[mode] || 0 };
   const taken = performance.now();
-  const better = o.shot && o.shot.result.catch((e) => {
+  const { front } = camera;
+  if (o.portrait) portraying++;
+  showInstant(canvas, canvas.width, canvas.height);
+  // Was there anything to see? Asked of the small copy, and not before it is on the screen. When iOS ends its graphics process
+  // every canvas turns black without an error, and a photo that turned black must not pass for one of a dark room.
+  const light = frames(2).then(() => Math.max(...graySquare($('galprev'), 104, 104))).catch(() => 0);
+  const dropped = async (left = (v) => v) => left(await light) > 8 || Math.max(lostAt, mutedAt) > taken - DROP_MS;
+  // Noir turns a dim room black, and then a black file is right.
+  const filtered = o.matrix ? (v) => v * (o.matrix[0] + o.matrix[1] + o.matrix[2]) + o.matrix[3] : undefined;
+  const lost = async (blob, w, h, from) => (await isBlack(blob, w, h, from)) && (await dropped(filtered));
+  const better = o.shot && o.shot.result.then(async (m) => {
+    if (m.blob && (await lost(m.blob, m.w, m.h))) throw lostPicture();
+    return m;
+  }).catch((e) => {
     log('engine: keeping the plain frame', e);
     if (mode === 'night') toast('The night frames could not be combined, so a single one was saved', 4500);
     return null;
@@ -1332,7 +1416,19 @@ function develop(canvas, mode, o = {}) {
     else if (!(await store.replace(rec.uid, { blob, thumb, w, h }))) return; // deleted meanwhile
     perf(mode, { size: ((w * h) / 1e6).toFixed(1) + 'MP', kb: Math.round(blob.size / 1024), saved: performance.now() - taken, ...more, ...info });
   };
-  showInstant(canvas, canvas.width, canvas.height);
+  /** The canvas has been emptied. If the camera still shows the same thing, take that. @returns {boolean} */
+  const again = () => {
+    if (!['photo', 'portrait'].includes(mode) || mode !== state.mode || front !== camera.front || document.hidden || camera.queued || !camera.delivers || performance.now() - taken > AGAIN_MS) return false;
+    const { vw, vh, ar, zoom, mirror } = frameParams();
+    const next = grab(video, vw, vh, { ar, zoom, mirror, readback: !!o.matrix });
+    if (!graySquare(next, next.width, next.height).some((v) => v > 8)) {
+      freeCanvas(next); // the camera went down as well
+      return false;
+    }
+    freeCanvas(canvas);
+    canvas = next;
+    return true;
+  };
   darkroom.run(
     'photo',
     async (next) => {
@@ -1346,8 +1442,21 @@ function develop(canvas, mode, o = {}) {
         // take their time, and when the app is being left: what is not finished then may never be.
         const first = out === undefined || document.hidden || (o.portrait && !portraits.proven);
         const plain = async (here) => {
-          if (o.matrix) await applyMatrix(canvas, o.matrix);
-          await file(await encodePhoto(canvas, meta, here), { queued, ...(here && { first: 'plain' }) });
+          const write = async () => {
+            if (o.matrix) {
+              // Looked at before the filter: with one that lifts the shadows an emptied canvas would be grey.
+              if (empty(canvas) && (await dropped())) throw lostPicture();
+              await applyMatrix(canvas, o.matrix);
+            }
+            return encodePhoto(canvas, meta, here, lost);
+          };
+          const made = await write().catch(async (e) => {
+            if (!e.lost || !again()) throw e;
+            const late = await write();
+            toast('The phone dropped the picture, so this one was taken a moment later', 4500);
+            return late;
+          });
+          await file(made, { queued, ...(here && { first: 'plain' }) });
         };
         if (!o.portrait) {
           let failed = null; // the plain frame could not be stored: then the better one has to do
@@ -1362,8 +1471,12 @@ function develop(canvas, mode, o = {}) {
           return;
         }
         /** Store the photo as it is, before it is made into a portrait. Should that fail, the portrait may still come out. */
+        let gone = false; // the canvas has been emptied
         const keep = async () => {
-          if (!rec) await plain(true).catch((e) => log('the plain portrait', e));
+          if (!rec) await plain(true).catch((e) => {
+            gone = !!e.lost;
+            log('the plain portrait', e);
+          });
         };
         /** The photo is safe. Making a portrait of it does not hold up the ones behind it any more. */
         const safe = async () => {
@@ -1373,8 +1486,13 @@ function develop(canvas, mode, o = {}) {
         if (first) {
           await safe();
           if (better && !out) out = await soon(better, PORTRAIT_MS);
+          if (gone && !out) throw lostPicture(); // no hard work for a black picture
         }
-        if (better && !out) better.then((unused) => unused && unused.picture.close());
+        if (better && !out) {
+          better.then((unused) => unused && unused.picture.close());
+          if (o.shot.drop) o.shot.drop(); // not both engines at work at once
+        }
+        engine.clear();
         // The portrait worker finds what the photo is about, blurs the rest and writes the file.
         let made = null;
         for (let tries = 2; tries; tries--) {
@@ -1391,6 +1509,7 @@ function develop(canvas, mode, o = {}) {
           if (out) out.picture.close();
           made = out = null; // made in the background, so it may be wrong: once more, from the plain frame
         }
+        if (made && (await lost(made.blob, made.w, made.h))) made = null;
         if (made) {
           if (made.kind === 'none') toast(portraits.able ? 'Saved without blur: ' + (o.tap ? 'nothing found there. Tap another place' : 'tap what should stay sharp') : 'No person found, so the photo was saved without blur', 3600);
           return await file({ ...made, info: { ...(out && out.info), ...made.info } }, { queued });
@@ -1402,15 +1521,31 @@ function develop(canvas, mode, o = {}) {
         if (out) {
           canvas.width = out.w;
           canvas.height = out.h;
-          canvas.getContext('2d', { alpha: false }).drawImage(out.picture, 0, 0);
+          try {
+            canvas.getContext('2d', { alpha: false }).drawImage(out.picture, 0, 0);
+          } catch (e) {
+            log('the picture of the engine', e); // seen below
+          }
           out.picture.close();
+        }
+        if (empty(canvas) && (await dropped())) {
+          if (!rec) throw lostPicture();
+          toast('The blur is not available right now, so the photo was saved without it', 4500);
+          return;
         }
         const before = lefts;
         const blurred = await blurBackground(canvas, o.portrait, o.tap);
         // Painted in the background it may be wrong as well: then the photo stays as it is.
-        if (!rec || (lefts === before && (out || blurred))) await file({ ...(await encodePhoto(canvas, meta)), info: out ? out.info : null }, { queued });
+        if (rec && (lefts !== before || !(out || blurred))) return;
+        const final = await encodePhoto(canvas, meta, false, lost).catch((e) => {
+          if (!rec) throw e;
+          log('the portrait could not be written', e);
+          toast('The blur is not available right now, so the photo was saved without it', 4500);
+        });
+        if (final) await file({ ...final, info: out ? out.info : null }, { queued });
       } finally {
         freeCanvas(canvas);
+        if (o.portrait) portraying--;
       }
     },
     { photo: true, weight: o.light ? LIGHT : 1 }
@@ -1418,6 +1553,8 @@ function develop(canvas, mode, o = {}) {
 }
 
 const PATIENCE_MS = 4000;
+const DROP_MS = 5000; // trouble with the graphics so shortly before a photo, or after it, explains why it is black
+const AGAIN_MS = 3000; // later than that, a new picture would show something else
 const PORTRAIT_MS = 8000;
 const leaving = new Set(); // called when the app goes into the background
 let lefts = 0; // how often it did
@@ -1450,7 +1587,10 @@ async function fromEngine(better, ms = PATIENCE_MS) {
 const onScreen = () => new Promise((resolve) => (document.hidden ? document.addEventListener('visibilitychange', () => resolve(), { once: true }) : resolve()));
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) return;
+  if (!document.hidden) {
+    backAt = performance.now();
+    return;
+  }
   lefts++;
   dropMoment();
   dropTap();
@@ -1539,13 +1679,19 @@ function endShot() {
   shot = null;
 }
 
+let portraying = 0; // portraits being made: the live effect rests
 let merging = 0; // photos the engine is still putting together, each from several frames
 
 /**
  * What to ask of the photo engine; null when it is switched off or has enough to do: then the plain frame is the photo.
- * It never works beside the portrait worker: both at full size are too much for a phone with little memory.
+ * It never works beside the portrait worker: both at full size are too much for a phone with little memory. After the
+ * graphics went down under it, it gets fewer frames.
  */
-const merge = (wish) => (state.enhance && merging < MAX_WAITING && !portraits.photos ? { most: merging ? 3 : 8, ...wish } : null);
+const merge = (wish) => {
+  if (!state.enhance || merging >= MAX_WAITING || portraits.photos) return null;
+  const o = { most: merging ? 3 : 8, ...wish };
+  return engine.strikes ? { ...o, most: Math.min(o.most, wish.least ? 4 : 3), ...(wish.least && { least: 3 }) } : o;
+};
 
 /** Can the engine take in a single frame by itself, so that the page needs no full-size copy? Only when it knows that frames arrive upright. */
 const engineHolds = () => state.mode === 'photo' && state.enhance && engine.ready && engine.trusted && engine.upright === video.videoWidth + 'x' + video.videoHeight;
@@ -1597,9 +1743,10 @@ function photoNow(burst = false) {
 
 /**
  * A portrait of this moment. The blur is added later, so the engine gives back a picture instead of a file. While
- * another photo is still being made a single frame has to do, see merge().
+ * another photo is still being made a single frame has to do, see merge(). Also once the graphics went down while a
+ * portrait was made: then the portrait worker does its part alone.
  */
-const portraitNow = () => ({ ...snap(darkroom.waiting ? null : merge({ look: 'photo', out: 'picture' })), portrait: state.depth, tap: subjectTap.at(camera.front && state.mirrorFront) });
+const portraitNow = () => ({ ...snap(darkroom.waiting || portraits.strikes ? null : merge({ look: 'photo', out: 'picture' })), portrait: state.depth, tap: subjectTap.at(camera.front && state.mirrorFront) });
 
 // The finger touches the shutter some tenths of a second before it is lifted, and the photo is meant to show what was
 // there at the touch. So that moment is kept, and used when the finger is lifted.
@@ -1676,7 +1823,7 @@ async function shootSystem(onStuck) {
     const oh = swap ? sys.w : sys.h;
     const untouched = sys.t.rot === 0 && !sys.t.flip && !p.mirror && p.zoom === 1 && plain && Math.abs(ow / oh - p.ar) < 0.012;
     if (untouched) {
-      const thumb = await makeThumb(sys.img, sys.w, sys.h);
+      const thumb = await makeThumb(sys.img, sys.w, sys.h).catch((e) => (log('thumbnail', e), null)); // the photo itself is in hand
       const blob = await dated(sys.blob, { created, software: APP }); // it keeps the data of the camera when there is any
       store.add({ type: 'image', blob, thumb, created, w: sys.w, h: sys.h, mode: 'photo', size: blob.size });
       return true;
@@ -1696,11 +1843,11 @@ const NIGHT_WAIT_MS = 5000;
 const countNight = (n, total) => ($('busytext').textContent = 'Hold still\u2026 ' + Math.min(n, total) + '/' + total);
 
 /** Night in the photo engine: slower frames let more light in, ten of them become one picture at full size. */
-async function shootNightFast(t0) {
+async function shootNightFast(t0, wish) {
   const slow = await camera.setFrameRate(5);
   try {
     if (slow) await sleep(900); // let auto-exposure settle on the longer shutter
-    const still = snap({ ...NIGHT, span: slow ? 3600 : 1500, progress: (n) => countNight(n, NIGHT.most) });
+    const still = snap({ ...wish, span: slow ? 3600 : 1500, progress: (n) => countNight(n, wish.most) });
     if (!still.shot) {
       freeCanvas(still.canvas); // a single frame is no night photo
       return false;
@@ -1725,7 +1872,8 @@ async function shootNight() {
   const p = settledParams();
   const t0 = performance.now();
   setBusy('Hold still\u2026');
-  if (engine.ready && merge(NIGHT) && (await shootNightFast(t0))) return;
+  const wish = merge(NIGHT);
+  if (engine.ready && wish && (await shootNightFast(t0, wish))) return;
   const { canvas, used } = await captureNight({
     video,
     camera,
@@ -1913,6 +2061,22 @@ async function micTrack() {
 /** The same without waiting: null while the microphone still has to be opened. */
 const soundNow = () => (!state.audio ? { stream: null, track: null } : mic.track ? mic.use() : null);
 
+/**
+ * Something takes the microphone away (an alarm, a call). From then on the times in the film are wrong, so it ends there.
+ * @returns {() => void} stops listening: the microphone stays open for the next recording
+ */
+function endWithSound(track, running) {
+  const off = new AbortController();
+  const gone = () => {
+    if (!running()) return;
+    log('microphone interrupted', track.readyState);
+    toast('The recording ended here: the microphone was interrupted', 4000);
+    stopSession();
+  };
+  for (const type of track ? ['mute', 'ended'] : []) track.addEventListener(type, gone, { signal: off.signal });
+  return () => off.abort();
+}
+
 const CANCELLED = new Error('Cancelled');
 let starting = null; // from the tap until the recording runs: { off: rejects when called off, cancel() }
 let startingTimer = 0;
@@ -2029,6 +2193,7 @@ async function startVideo() {
       return;
     }
     log('recorder stalled; falling back', { sound: withSound, canvas: useCanvas });
+    rec.take.queue = null; // what it may still deliver is not kept, so it must not come back at the next start either
     try {
       if (rec.active) rec.rec.stop();
     } catch {
@@ -2055,10 +2220,12 @@ async function startVideo() {
     throw e;
   }
   perf('video start', { ms: t0 - tap, sound: withSound ? 'yes' : 'no', source: feed ? (feed.painter.gpu ? 'webgl' : '2d') : 'camera', intap: inTap ? 'yes' : 'no' });
+  const deaf = endWithSound(sound.track, () => session === me && withSound);
   me = session = {
     kind: 'video',
     hud: () => fmtTime((performance.now() - t0) / 1000),
     stop: () => {
+      deaf();
       const duration = (performance.now() - t0) / 1000;
       const usedFeed = feed;
       const size = { w, h };
@@ -2104,10 +2271,12 @@ async function startCinematic() {
   keepThumb(rec, thumb);
   const w = fx.width;
   const h = fx.height;
-  session = {
+  const deaf = endWithSound(sound.track, () => session === me);
+  const me = (session = {
     kind: 'cinematic',
     hud: () => fmtTime((performance.now() - t0) / 1000),
     stop: () => {
+      deaf();
       const duration = (performance.now() - t0) / 1000;
       if (rec.stalled && !rec.bytes) mic.renew(); // most likely it is dead; the next recording gets a new one
       const file = rec.stop();
@@ -2128,7 +2297,7 @@ async function startCinematic() {
         { thumb, created, duration, w, h }
       );
     },
-  };
+  });
   setRecordingUi(true);
 }
 
@@ -2138,9 +2307,10 @@ async function startSloMo() {
   const slo = new SloMo({
     video,
     factor: state.slomo,
+    created,
     mirror: camera.front && state.mirrorFront,
-    onLimit: () => {
-      toast('Slo-mo clips are limited to 20 seconds');
+    onLimit: (e) => {
+      toast(e ? 'The video encoder stopped, so the clip ends here' : 'Slo-mo clips are limited to 20 seconds');
       stopSession();
     },
   });
@@ -2178,6 +2348,7 @@ async function startLapse() {
   const lapse = new Lapse({
     video,
     interval: state.lapseInterval,
+    created,
     mirror: camera.front && state.mirrorFront,
     onLimit: (e) => {
       toast(e ? 'The video encoder stopped, so the time-lapse ends here' : 'Time-lapse reached its 2-minute maximum');
@@ -2669,6 +2840,7 @@ const app = {
   engine,
   set,
   setLevel,
+  videoResNow,
   videoResOptions,
   videoFpsOptions,
   refreshGalleryButton,
@@ -2859,6 +3031,7 @@ async function quiet(agreed) {
   }
   if (store.status().memOnly > agreed) throw new Error('there is a new capture that is only in memory');
 }
+
 /** Switch to the new build through the service worker. False when that route is not available. */
 async function swapBuild(agreed) {
   const reg = swReg || (navigator.serviceWorker && (await navigator.serviceWorker.getRegistration()));
@@ -2896,7 +3069,7 @@ async function update() {
     old = navigator.serviceWorker && (await navigator.serviceWorker.getRegistration());
     if (old && navigator.serviceWorker.controller && !old.waiting) {
       // The new build could not be stored in full (yet). The one in use is complete, so keep it.
-      toast('The update is not complete on the server yet. Try again in a few minutes.', 4500);
+      toast(old.installing ? 'The update is still downloading. Try again in a moment.' : 'The update is not complete on the server yet. Try again in a few minutes.', 4500);
       return;
     }
     url += '?v=' + encodeURIComponent(updateRev);
@@ -2922,7 +3095,10 @@ $('update').addEventListener('click', async () => {
   }
   btn.disabled = true;
   btn.textContent = 'Updating\u2026';
-  await update().catch((e) => log('update', e));
+  await update().catch((e) => {
+    log('update', e);
+    if (!session) toast('Something is still being captured or saved. Tap again in a moment.', 3500);
+  });
   // Still here, so not now. What has been downloaded stays: the next tap is quick.
   btn.disabled = false;
   btn.textContent = 'Update ready \u00b7 tap to reload';

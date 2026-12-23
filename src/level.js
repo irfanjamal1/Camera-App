@@ -33,6 +33,7 @@ export class Level {
   constructor(onRoll) {
     this.onRoll = onRoll;
     this.active = false;
+    this.resting = false;
     this.smooth = null;
     this.handler = (e) => {
       const r = rollFromOrientation(e.beta, e.gamma, screenAngle());
@@ -69,13 +70,14 @@ export class Level {
     } catch {
       return false;
     }
-    window.addEventListener('deviceorientation', this.handler);
+    if (!this.resting) window.addEventListener('deviceorientation', this.handler); // the tap may have opened a sheet as well
     this.active = true;
     return true;
   }
 
   /** Nobody can see it now (true), or somebody can again. This does not make iOS ask for permission again. */
   rest(on) {
+    this.resting = on;
     if (!this.active) return;
     if (on) window.removeEventListener('deviceorientation', this.handler);
     else window.addEventListener('deviceorientation', this.handler); // once more makes no difference

@@ -444,18 +444,14 @@ export function noiseLevels(px) {
     for (let c = 0; c < 3; c++) lists[(l * BINS) >> 8][c].push(px[i + c]);
   }
   const floor = [0.0015, 0.0008, 0.001];
+  // The noise of a very dark clip. What lies above passes by faster than the search reaches; taken for noise, it would be let in and smear.
+  const most = [0.024, 0.012, 0.055];
   const out = lists.map((step) => step.map((v, c) => {
     if (v.length < 24) return NaN;
     v.sort((a, b) => a - b);
     const m = v[Math.floor(v.length * 0.3)] / 255; // tiles with motion are at the other end
-    return Math.max(floor[c], ((m * m) / 8) * 1.08); // undo the encoding
+    return Math.min(most[c], Math.max(floor[c], ((m * m) / 8) * 1.08)); // undo the encoding
   }));
-  // Most of a step passing by faster than the search reaches is motion, not noise: kept below what the trust test can tell apart.
-  for (let c = 0; c < 3; c++) {
-    const seen = out.map((row) => row[c]).filter(Number.isFinite).sort((a, b) => a - b);
-    const top = Math.min(0.027, Math.max(0.012, 2 * (seen[seen.length >> 1] || 0)));
-    for (const row of out) if (row[c] > top) row[c] = top;
-  }
   for (let c = 0; c < 3; c++) {
     const known = out.map((row, i) => [i, row[c]]).filter((x) => Number.isFinite(x[1]));
     // brightness steps that do not occur borrow from the nearest one that does

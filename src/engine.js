@@ -4,6 +4,8 @@
 // Nothing depends on it: without a worker, WebGL2 or VideoFrame (iOS 16 and older), after a failed self
 // test or after any error the app develops the plain shutter frame, as it always did.
 
+import { stillCounts } from './request.js';
+
 const MARK = 'cam.engine.v1';
 const START_MS = 20000; // on some phones the first graphics context takes 15 s (WebKit bug 303827)
 const SILENCE = 15; // seconds without a sign of life while there is work: the worker hangs
@@ -12,21 +14,24 @@ const PROOF = 3; // photos that have to come out well before the engine is trust
 const FORGET = 9; // good photos after which an old crash no longer counts
 const FLYING = 4; // frames on their way to the worker: the camera has few buffers, and stops without them
 
+let missing = ''; // what the worker turned out not to have (WebGL2, until iOS 16): on such a phone it never works
+
 /** What the last session left behind: `busy` still set means the page was killed while it merged. */
 function readMark() {
   try {
     const m = JSON.parse(localStorage.getItem(MARK) || '{}');
     const n = (v) => Math.min(9, Math.max(0, Number(v) || 0));
-    return { strikes: n(m.strikes), wins: n(m.wins), busy: m.busy === true, build: String(m.build || '') };
+    return { strikes: n(m.strikes), wins: n(m.wins), busy: m.busy === true, build: String(m.build || ''), on: String(m.on || ''), at: Number(m.at) || 0 };
   } catch {
     return { strikes: 0, wins: 0, busy: false, build: '' };
   }
 }
 
 export class Engine {
-  /** @param {{log: (...a: any[]) => void, url?: string, build?: string}} o */
-  constructor({ log, url = 'assets/photo-worker.js', build = '' }) {
+  /** @param {{log: (...a: any[]) => void, url?: string, build?: string, onLost?: () => void}} o onLost: the system took the graphics context away */
+  constructor({ log, url = 'assets/photo-worker.js', build = '', onLost = () => {} }) {
     this.log = log;
+    this.onLost = onLost;
     this.url = url;
     this.build = build;
     this.worker = null;
@@ -45,11 +50,13 @@ export class Engine {
     this.upright = ''; // size of the camera frames that are known to arrive upright
     this.asked = false; // colour() waits for its answer
     const m = readMark();
-    if (m.build !== build) m.strikes = m.wins = 0; // a new version gets a new chance
+    if (!stillCounts(m, build)) m.strikes = m.wins = m.at = 0; // a new version gets a new chance
     if (m.busy && m.build === build) {
       m.strikes++;
       m.wins = 0;
+      m.at = Date.now();
     }
+    this.at = m.at; // time of the last strike
     this.strikes = m.strikes;
     this.wins = m.wins;
     this._mark(false);
@@ -59,7 +66,7 @@ export class Engine {
     if (this._busy === busy) return;
     this._busy = busy;
     try {
-      localStorage.setItem(MARK, JSON.stringify({ strikes: this.strikes, wins: this.wins, busy, build: this.build }));
+      localStorage.setItem(MARK, JSON.stringify({ strikes: this.strikes, wins: this.wins, busy, build: this.build, on: navigator.userAgent, at: this.at }));
     } catch {
       /* private mode: no memory of crashes */
     }
@@ -76,6 +83,7 @@ export class Engine {
    */
   rest() {
     if (this.started) this.disturbed = true;
+    this.left = true;
     for (const job of [...this.jobs.values()]) {
       if (!job.merging) continue; // a file that is being written, or a burst shot: better finished than lost
       this._send(job, { t: 'drop' });
@@ -86,13 +94,30 @@ export class Engine {
     this._mark(false);
   }
 
+  /** Something else needs the memory now: what the engine keeps ready for the next photo is given back at once. */
+  clear() {
+    if (this.ready && !this.jobs.size) this.worker.postMessage({ t: 'rest' });
+  }
+
+  /**
+   * The graphics context was lost while a photo was made. On iOS the camera and every canvas go down with it. Counted like
+   * a crash of the page: the next photos are stored plain first and ask for less, and after the second time the engine stays off.
+   */
+  _struck() {
+    this.strikes++;
+    this.wins = 0;
+    this.at = Date.now();
+    this._busy = null; // to be written down
+    this.log('engine: graphics lost while a photo was made', { strikes: this.strikes });
+  }
+
   static get supported() {
-    return typeof Worker === 'function' && typeof OffscreenCanvas === 'function' && typeof VideoFrame === 'function' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
+    return !missing && typeof Worker === 'function' && typeof OffscreenCanvas === 'function' && typeof VideoFrame === 'function' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
   }
 
   /** Forget past failures (the user switched the feature on again). */
   forgive() {
-    this.strikes = this.failures = 0;
+    this.strikes = this.failures = this.at = 0;
     this._busy = null;
     this._mark(false);
   }
@@ -101,7 +126,7 @@ export class Engine {
   start() {
     this.wanted = true;
     if (!this.starting) {
-      if (!Engine.supported) this.why = 'not supported by this browser';
+      if (!Engine.supported) this.why = missing || 'not supported by this browser';
       else if (this.strikes >= 2) this.why = 'switched off after ' + this.strikes + ' crashes';
       else if (this.failures < TRIES) this.starting = new Promise((resolve) => this._launch(resolve));
     }
@@ -160,6 +185,7 @@ export class Engine {
   _message(m) {
     if (this.head && this.head.id === m.id) this.silent = 0;
     if (m.t === 'ready') {
+      if (m.why === 'no WebGL2' && !this.disturbed) missing = m.why;
       if (!m.ok) return this._fail(m.why, !m.lost && !this.disturbed);
       this.ready = true;
       this.why = '';
@@ -168,10 +194,17 @@ export class Engine {
       if (this.video) this.colour(this.video);
       return;
     }
-    if (m.t === 'lost') return this._fail(m.why); // the system took the graphics context away
+    if (m.t === 'lost') {
+      // Contexts that iOS took away while the app was in the background are reported when it is back.
+      const lost = /context lost/.test(m.why);
+      if (lost && !document.hidden && !this.left && [...this.jobs.values()].some((job) => job.merging)) this._struck();
+      this._fail(m.why);
+      if (lost) this.onLost();
+      return;
+    }
     if (m.t === 'colour') {
       this.upright = m.size || '';
-      this.asked = false;
+      this.asked = this.left = false;
       if (m.gamma) this.gamma = m.gamma;
       this.log('engine colour', { gamma: this.gamma, size: m.size, off: m.off, why: m.why });
       return;
@@ -222,7 +255,7 @@ export class Engine {
     this.failures = 0;
     if (this.wins >= FORGET) return;
     this.wins++;
-    if (this.wins === FORGET) this.strikes = 0;
+    if (this.wins === FORGET) this.strikes = this.at = 0;
     this._busy = null; // to be written down with the next mark
   }
 

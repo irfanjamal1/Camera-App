@@ -2,6 +2,8 @@
 // "node test/t2.mjs video" or "... film" (time-lapse and slo-mo) runs one half.
 import { startServer, stopServer, launch, open, count, waitCount, waitIdle, records, clearStore, samples, videoProbe, setMode, shutter, ctl, color, MARK, check, summary, OUT } from './h.mjs';
 import fs from 'node:fs';
+import { readMp4 } from '../src/mp4io.js';
+const dated = async (b64) => Math.abs((await readMp4(new Blob([Buffer.from(b64, 'base64')]))).created - Date.now()) < 120000;
 await startServer();
 const browser = await launch();
 try {
@@ -104,9 +106,19 @@ try {
     p = await videoProbe(page, recs[0].id, [MARK.red, [1 - MARK.red[0], MARK.red[1]]]);
     check('mirrored front video when the setting is on', !color.isRed(p.px[0]) && color.isRed(p.px[1]), JSON.stringify(p.px));
     await page.evaluate(() => window.__cam.app.set('mirrorFront', false));
-    await page.locator('#flip').tap();
-    await page.waitForFunction(() => !window.__cam.camera.front && window.__cam.camera.live && !window.__cam.camera.opening);
-    await page.waitForTimeout(400);
+    const flip = async (front) => {
+      await page.locator('#flip').tap();
+      await page.waitForFunction((front) => window.__cam.camera.front === front && window.__cam.camera.live && !window.__cam.camera.opening, front);
+      await page.waitForTimeout(500);
+      return (await ctl(page, 'res').textContent()) + ' ' + (await page.evaluate(() => window.__mock.asked.at(-1).width));
+    };
+    await flip(false);
+    await page.evaluate(() => window.__cam.app.set('videoRes', '2160'));
+    await page.waitForTimeout(700);
+    const seen = [await flip(true), await flip(false), await page.evaluate(() => JSON.parse(localStorage.getItem(Object.keys(localStorage).find((k) => /"videoRes"/.test(localStorage.getItem(k))))).videoRes)];
+    check('4K: the front camera films in HD, the setting stays for the rear camera', seen.join() === 'HD 1920,4K 3840,2160', seen.join());
+    await page.evaluate(() => window.__cam.app.set('videoRes', '1080'));
+    await page.waitForTimeout(700);
   }
 
   if (half !== 'video') {
@@ -129,6 +141,7 @@ try {
     // keep a copy for an independent ffprobe check
     const b64 = await page.evaluate(async (id) => { const r = await window.__cam.store.get(id); const buf = new Uint8Array(await r.blob.arrayBuffer()); let s = ''; for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000)); return btoa(s); }, recs[0].id);
     fs.writeFileSync(OUT + '/out-lapse.mp4', Buffer.from(b64, 'base64'));
+    check('the time-lapse file carries its date', await dated(b64));
 
     console.log('T12 slo-mo');
     await clearStore(page);
@@ -146,6 +159,7 @@ try {
     check('slo-mo upright', color.isRed(p.px[0]), JSON.stringify(p.px));
     const b64s = await page.evaluate(async (id) => { const r = await window.__cam.store.get(id); const buf = new Uint8Array(await r.blob.arrayBuffer()); let s = ''; for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000)); return btoa(s); }, recs[0].id);
     fs.writeFileSync(OUT + '/out-slomo.mp4', Buffer.from(b64s, 'base64'));
+    check('the slo-mo file carries its date', await dated(b64s));
     await ctl(page, 'speed').tap();
     check('speed chip switches to quarter speed', (await page.evaluate(() => window.__cam.state.slomo)) === 4);
     await clearStore(page);

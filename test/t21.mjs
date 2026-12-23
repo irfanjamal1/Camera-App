@@ -170,12 +170,12 @@ const near = (a, b, d = 0.02) => !!a && Math.hypot(a[0] - b[0], a[1] - b[1]) < d
 const sharp = async (page, id, [x, y], d = 0.05) => (await patchStats(page, id, [x - d, y - d * 0.75, 2 * d, 1.5 * d])).sharp;
 
 /** Take a portrait and return its record and what the engine reported about it (log: why there may be nothing). */
-async function portrait(page) {
+async function portrait(page, ms = 40000) {
   const before = await page.evaluate(() => window.__cam.store.count());
   page.lines.length = 0;
   await shutter(page);
-  await waitCount(page, before + 1, 40000);
-  await waitIdle(page, 40000);
+  await waitCount(page, before + 1, ms);
+  await waitIdle(page, ms);
   const line = page.lines.filter((l) => l.includes('perf portrait')).pop() || ''; // the plain photo may have been stored first
   const log = page.lines.filter((l) => /portrait|engine/.test(l) && !l.includes('perf')).join(' | ');
   return { ...(await records(page))[0], line, log, subject: (line.match(/subject=(.+?) percent=/) || [])[1] || '' };
@@ -413,6 +413,25 @@ async function therest() {
 
   await tapAt(page, await ring(page));
 
+  console.log('T220 one after the other: the live blur rests while a portrait is made');
+  await page.waitForFunction(() => window.__cam.live && !document.getElementById('fx').hidden, null, { timeout: 15000 });
+  await page.evaluate(() => {
+    const { portraits } = window.__cam;
+    const { photo } = portraits;
+    portraits.photo = async (...a) => {
+      await new Promise((r) => setTimeout(r, 600));
+      const { engine } = window.__cam.live.view;
+      window.__rest = { hidden: document.getElementById('fx').hidden, frame: !!engine.g.input, spare: engine.g.pool.size, merging: window.__cam.engine.jobs.size };
+      return photo.apply(portraits, a);
+    };
+    window.__undo = () => { portraits.photo = photo; };
+  });
+  await portrait(page);
+  const rest = await page.evaluate(() => (window.__undo(), window.__rest));
+  check('it has given back the camera frame, and the plain live picture is on the screen', rest.hidden && !rest.frame && !rest.spare && !rest.merging, JSON.stringify(rest));
+  await page.waitForFunction(() => !document.getElementById('fx').hidden, null, { timeout: 8000 }).catch(() => {});
+  check('and goes on afterwards', await page.evaluate(() => !document.getElementById('fx').hidden && !!window.__cam.live.view.engine.g.input));
+
   console.log('T217 the engine dies');
   await page.evaluate(async () => { window.__mock.image = await window.__mock.loadImage('/fx/astronaut.png'); });
   await page.waitForTimeout(500);
@@ -453,6 +472,29 @@ async function therest() {
   p = await portrait(page);
   const signs = await page.evaluate(() => { window.__cam.portraits.patience = 15; return window.__signs; });
   check('slow is not taken for hanging', p.subject === 'people' && signs >= 3, JSON.stringify([signs, p.line, p.log]));
+  // iOS takes the graphics context away in the middle of a portrait.
+  const losing = () => {
+    const { portraits, engine } = window.__cam;
+    const ask = portraits._ask;
+    portraits._ask = function (message, ...a) {
+      const answer = ask.call(this, message, ...a);
+      if (message.t !== 'photo') return answer;
+      portraits._ask = ask;
+      this._message({ t: 'failed', id: this.next - 1, why: 'graphics context lost', fatal: true });
+      return answer;
+    };
+    window.__merges = 0;
+    const { shoot } = engine;
+    engine.shoot = function (...a) { window.__merges++; return shoot.apply(this, a); };
+  };
+  await page.evaluate(losing);
+  p = await portrait(page);
+  const struck = await page.evaluate(() => [window.__cam.portraits.strikes, window.__cam.portraits.proven, JSON.parse(localStorage.getItem('cam.subject.v1')).strikes]);
+  check('context lost during a portrait: the photo is there, and it is remembered', p.w === 960 && JSON.stringify(struck) === '[1,false,1]', JSON.stringify([struck, p.line]));
+  await page.evaluate(() => { window.__merges = 0; });
+  p = await portrait(page);
+  check('the next one: stored plain first, and the portrait worker has the graphics to itself', p.subject === 'people' && page.lines.some((l) => /perf portrait.*first=plain/.test(l)) && (await page.evaluate(() => window.__merges)) === 0, JSON.stringify([p.line, p.log]));
+  await page.evaluate(() => { const { portraits } = window.__cam; portraits.strikes = 0; portraits.proven = true; });
   // The older effect knows people only: it must not blur just what the user has tapped.
   await tapAt(page, [BACK[0] + BACK[2] / 2, BACK[1] + BACK[3] / 2]);
   await page.evaluate(dying);
@@ -479,7 +521,7 @@ async function therest() {
 }
 
 async function big() {
-  console.log('T219 a portrait at 12 MP, and what it costs');
+  console.log('T219 a portrait at full size (5 MP), and what it costs');
   const page = await open(browser, { init: () => { window.__mock.maxDim = 4032; window.__mock.maxFps = 6; } });
   listen(page);
   await page.evaluate(async () => { window.__mock.image = await window.__mock.loadImage('/fx/astronaut.png'); });
@@ -498,19 +540,19 @@ async function big() {
       return photo.apply(p, a);
     };
   });
-  const p = await portrait(page);
+  const p = await portrait(page, 120000); // here the processor does the work of the graphics chip
   const gap = await page.evaluate(() => (clearInterval(window.__tick), Math.round(window.__gap)));
   const [b, f] = [await patchStats(page, p.id, BACK), await patchStats(page, p.id, FACE)];
   console.log('   longest block of the page', gap, 'ms, background and face', b.coarse.toFixed(2), f.coarse.toFixed(2), '|', p.line);
-  check('the worker makes it at full size, the background is blurred', p.subject === 'people' && p.w === 3024 && p.h === 4032 && b.coarse < f.coarse * 0.35, JSON.stringify([p.line, p.log, p.w, p.h, b.coarse, f.coarse]));
-  check('no console errors at 12 MP', page.errors.length === 0, page.errors.join(' | '));
+  check('the worker makes it at full size, the background is blurred', p.subject === 'people' && p.w === 1920 && p.h === 2560 && b.coarse < f.coarse * 0.35, JSON.stringify([p.line, p.log, p.w, p.h, b.coarse, f.coarse]));
+  check('no console errors at this size', page.errors.length === 0, page.errors.join(' | '));
   await page.context().close();
 }
 
 try {
   if (wants('tap')) await tapping();
   if (wants('rest')) await therest();
-  if (wants('big')) await big();
+  if (wants('big')) await big().catch((e) => check('ran to the end', false, e.stack)); // said at once: closing the browser can hang after this
 } finally {
   await browser.close();
   stopServer();

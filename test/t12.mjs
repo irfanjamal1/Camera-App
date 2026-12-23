@@ -578,7 +578,7 @@ try {
       window.__shares = [];
       navigator.canShare = (d) => !!(d && d.files && d.files.length);
       navigator.share = (d) => {
-        const share = { keys: Object.keys(d).join(), names: d.files.map((f) => f.name), types: d.files.map((f) => f.type), inTap: !!window.event && window.event.type === 'click', active: navigator.userActivation.isActive };
+        const share = { keys: Object.keys(d).join(), names: d.files.map((f) => f.name), types: d.files.map((f) => f.type), sizes: d.files.map((f) => f.size), inTap: !!window.event && window.event.type === 'click', active: navigator.userActivation.isActive };
         window.__shares.push(share);
         if (how === 'closed') return Promise.reject(new DOMException('Abort due to cancellation of share.', 'AbortError'));
         if (how === 'pending') return window.__shares.length > 1 ? Promise.reject(new DOMException('share() is already in progress', 'InvalidStateError')) : new Promise(() => {});
@@ -788,6 +788,77 @@ try {
       await page.context().close();
       page = main;
     }
+  });
+
+  await part('T79 an enhanced film: its two versions', async () => {
+    const [uid] = await fill(['film', [600, 800]], 1000);
+    const [better, original] = await page.evaluate(async (uid) => {
+      const { store } = window.__cam;
+      const r = await store.get(uid);
+      const n = await store.replace(uid, { blob: new Blob([r.blob, new Uint8Array([0, 0, 0x13, 0x88]), 'free', new Uint8Array(4992)], { type: 'video/mp4' }), original: r.blob });
+      window.__sizes = new Map(); // of the files behind the addresses: the page's policy does not let us fetch those
+      const make = URL.createObjectURL;
+      URL.createObjectURL = (b) => { const url = make.call(URL, b); window.__sizes.set(url, b.size); return url; };
+      return [n.blob.size, r.blob.size];
+    }, uid);
+    await shareSheet();
+    await openAt(0);
+    const version = (name) => page.locator('#viewer .enhance button', { hasText: name });
+    const film = () => page.evaluate(async () => {
+      const v = document.querySelector('#viewstage .on video');
+      return { at: v.currentTime, ready: v.readyState, size: window.__sizes.get(v.src) };
+    });
+    const ready = () => page.waitForFunction(() => { const v = document.querySelector('#viewstage .on video'); return v && v.readyState >= 2 && !v.seeking; }, null, { timeout: 5000 });
+    await page.evaluate(() => { const v = document.querySelector('#viewstage .on video'); v.pause(); v.currentTime = 1.2; });
+    await ready();
+    await version('Original').tap();
+    await ready();
+    let f = await film();
+    check('Original goes on at the same place of the film', f.size === original && near(f.at, 1.2, 0.35), JSON.stringify(f));
+    await page.evaluate(() => { const [a, b] = ['Enhanced', 'Original'].map((t) => [...document.querySelectorAll('#viewer .enhance button')].find((x) => x.textContent === t)); a.click(); b.click(); });
+    await ready();
+    f = await film();
+    check('also after two switches in a row', f.size === original && near(f.at, 1.2, 0.6), JSON.stringify(f));
+
+    await page.locator('#viewsave').tap();
+    await asked();
+    check('saving the original: the question says that the enhanced one goes too', /The enhanced version was not in this save and is deleted too\./.test(await question()), await question());
+    check('and Keep is the one that Enter takes', await page.evaluate(() => document.activeElement.id === 'dialogno'));
+    await page.locator('#dialogno').tap();
+    await page.locator('#viewback').tap();
+    await page.locator('#galselect').tap();
+    await tile(0).tap();
+    await page.locator('#galsave').tap();
+    await asked();
+    const s = await shares();
+    check('from the gallery the enhanced one is saved', s[1] && s[1].sizes[0] === better, JSON.stringify([s, better, original]));
+    check('and the question says that the recording goes too', /The original recording was not in this save and is deleted too\./.test(await question()), await question());
+    await page.locator('#dialogno').tap();
+  });
+
+  await part('T80 a small phone, and fingers', async () => {
+    const was = page.viewportSize();
+    await page.setViewportSize({ width: 375, height: 553 }); // iPhone SE, with the bars of Safari
+    await ctl(page, 'aspect').tap(); // 16:9
+    await ctl(page, 'ev').tap();
+    await page.waitForTimeout(400);
+    const [f, r] = await page.evaluate(() => ['finder', 'tray'].map((id) => document.querySelector('#' + id + (id === 'tray' ? ' input[type=range]' : '')).getBoundingClientRect().toJSON()));
+    check('the exposure slider fits into a narrow viewfinder', r.width > 100 && r.left >= f.left && r.right <= f.right, JSON.stringify([f.left, f.right, r.left, r.right]));
+    await ctl(page, 'ev').tap();
+    await ctl(page, 'aspect').tap();
+    await ctl(page, 'aspect').tap(); // back to 4:3
+    await page.setViewportSize(was);
+    // 18 px from the middle: outside of the pill, inside of the 44 px that a finger needs.
+    const beside = (id) => page.evaluate((id) => {
+      const b = document.getElementById(id).getBoundingClientRect();
+      return [-18, 18].map((d) => document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2 + d).id).join();
+    }, id);
+    await page.evaluate(() => (document.getElementById('qr').hidden = false));
+    check('a tap close to "Open" and "Copy" of a QR code counts', (await beside('qropen')) === 'qropen,qropen' && (await beside('qrcopy')) === 'qrcopy,qrcopy', (await beside('qropen')) + ' ' + (await beside('qrcopy')));
+    await page.evaluate(() => (document.getElementById('qr').hidden = true));
+    await photos(1);
+    await openGallery(1);
+    check('and one close to "Clear all"', (await beside('galclear')) === 'galclear,galclear', await beside('galclear'));
   });
 
   await part('T72 the camera goes on when a sheet closes', async () => {

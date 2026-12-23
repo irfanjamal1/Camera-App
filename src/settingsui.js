@@ -157,7 +157,7 @@ export function openSettings() {
   body.append(
     ...group(
       'Video',
-      segRow('Resolution', null, resOptions.map((r) => [r, r === '2160' ? '4K' : r === '1080' ? '1080p' : '720p']), s.videoRes, (v) => app.set('videoRes', v)),
+      segRow('Resolution', null, resOptions.map((r) => [r, r === '2160' ? '4K' : r === '1080' ? '1080p' : '720p']), app.videoResNow(), (v) => app.set('videoRes', v)),
       segRow('Frame rate', null, fpsOptions.map((f) => [f, String(f)]), s.videoFps, (v) => app.set('videoFps', v)),
       hevcRecordingSupported()
         ? segRow('Format', 'High Efficiency files are about 40% smaller', [[false, 'H.264'], [true, 'HEVC']], s.hevc, (v) => app.set('hevc', v))

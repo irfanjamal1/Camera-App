@@ -20,13 +20,10 @@ const KEY_EVERY = 2; // seconds between key frames
 const WARM = 10; // frames that fill the noise filter again after a break
 const QUEUE_BYTES = 100e6; // graphics memory for the frames that wait for their path (six at least, whatever their size); four more are on their way
 const REST_MS = 3000; // when the camera is needed for longer than that, memory and codecs are given back meanwhile
+const LARGE = 2.1e6; // pixels: above Full HD that happens at once, or 320 MB would lie beside a photo that is being merged
 const SILENCE_MS = 40000; // no sign of life for so long (time in the background does not count): the job is given up
 const MOST_PIXELS = 3840 * 2160;
 const MOST_WORK = 10 * 60 * 30 * 1920 * 1080; // ten minutes of Full HD at 30 frames per second
-
-/** Could this browser do it at all? (Safari 16.4 and later) */
-export const enhanceSupported = () =>
-  typeof VideoDecoder === 'function' && typeof VideoEncoder === 'function' && typeof VideoFrame === 'function' && typeof WebGL2RenderingContext === 'function';
 
 /** An error whose message is meant for the user. */
 const refuse = (text) => Object.assign(new Error(text), { code: 'refused' });
@@ -243,14 +240,15 @@ class Job {
 
   /**
    * Between two frames: stop if asked to, wait while the camera is needed, and let the page react to the user.
-   * Throws 'rest' when the wait gets long, and at once in the background, where iOS ends large apps first: see run().
+   * Throws 'rest' when the wait gets long, and at once for large videos and in the background, where iOS ends large apps first: see run().
    */
   async turn() {
     this.check();
     const { hold } = this.opt;
     const t0 = now();
+    const large = this.w * this.h > LARGE;
     for (let wait; (wait = hold && hold()); this.check()) {
-      if (document.hidden || now() - t0 > REST_MS) throw Object.assign(new Error('resting'), { code: 'rest' });
+      if (large || document.hidden || now() - t0 > REST_MS) throw Object.assign(new Error('resting'), { code: 'rest' });
       await wait;
     }
     if (now() - this.breath > 12) {
@@ -338,7 +336,7 @@ class Job {
       size: enc.chunks.map((c) => c.size), key: enc.chunks.map((c) => c.key), dur: ts.map((x, i) => (i + 1 < ts.length ? ts[i + 1] - x : Math.round(plan.step * VTS))), off: [],
     };
     const a = movie.audio;
-    const sound = a && { ...passthroughAudio(blob, a, priming(opt)), off: [] };
+    const sound = a && { ...passthroughAudio(a, priming(opt)), off: [] };
     const body = [];
     let end = 0;
     let s = 0; // next sound sample

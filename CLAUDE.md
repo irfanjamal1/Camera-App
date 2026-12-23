@@ -18,7 +18,10 @@ node test/bench.mjs        # before/after measurements of built copies of the ap
 ```
 
 Most test files take names of parts as arguments (first lines of each file), so two halves can run at the
-same time with another `TEST_PORT`. `t9` rebuilds the tree: never next to another run in the same folder.
+same time with another `TEST_PORT`. `npm test` itself uses two ports, `TEST_PORT` and the one after it. `t9`
+rebuilds the tree: never next to another run in the same folder. A new test file with 12 MP photos or Enhance
+goes into `HEAVY` in `test/run.mjs`: two of those side by side can use up the memory of the computer. While the
+emulated graphics of headless Chrome is busy, the browser also piles up pictures of a visible preview.
 
 **Pushing to `main` deploys.** The generated files are committed, so always run `npm run build`
 before committing a source change, and commit the result. A rebuild of an unchanged tree is
@@ -43,7 +46,7 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 | `src/boot.js` | Asks for the camera while the app is still loading (only if the last start got it without a question) |
 | `src/camera.js` | getUserMedia wrapper: serialized queue, change of the running camera, zoom/torch/white-balance, time-boxed calls |
 | `src/request.js`, `src/freeze.js` | What to ask the camera for in every mode, notes about this phone's camera; the last picture, shown while the camera switches |
-| `src/engine.js`, `src/photo/` | Photo engine. Page side: takes frames, decides when the engine is trusted, restarts it. Worker (WebGL2): `burst.js` align and merge, `finish.js` noise, tone, sharpening, `exif.js` capture date |
+| `src/engine.js`, `src/photo/` | Photo engine. Page side: takes frames, decides when the engine is trusted, restarts it. Worker (WebGL2): `burst.js` align and merge, `finish.js` noise, tone, sharpening, `exif.js` capture date, `file.js` the finished file (used by the portrait worker too) |
 | `src/store.js` | Temporary gallery: memory-first, written to IndexedDB behind the scenes |
 | `src/gallery.js`, `src/viewstage.js` | Gallery and viewer; the picture in the viewer (pinch, pan, double tap, swipe, pull to close) |
 | `src/settingsui.js`, `src/health.js`, `src/dom.js` | Settings sheet, numbers for the diagnostics, small UI helpers and layers (focus, inert, Escape) |
@@ -98,15 +101,16 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 - `backdrop-filter` only on small elements floating over the live picture.
 - Honour `prefers-reduced-motion` and `prefers-reduced-transparency`.
 - A new sheet goes into `LAYERS` in `src/dom.js`; a new large file into `vendorFiles` in `build.mjs`.
-- The limits in `noiseLevels()` (`src/photo/burst.js`) stay above one rounding step of the camera, or
-  frames are left out unnoticed.
+- In `noiseLevels()` (`src/photo/burst.js`) the lower limits stay above one rounding step of the camera, or
+  frames are left out unnoticed; the upper ones stay below 0.0296, or things that moved are merged in.
 
 ## What iOS allows (checked against WebKit `safari-7624-branch`)
 
 - Camera capabilities exposed to a page: `zoom`, `torch`, `whiteBalanceMode`, size, frame rate.
   Not exposed: focus, exposure, ISO. So no tap-to-focus and no hardware exposure control.
-- `facingMode: environment` gives the virtual multi-lens camera; zoom 0.5-10 switches lenses, 1.0 is
-  the main lens. Lens buttons are zoom presets.
+- The virtual multi-lens camera has zoom 0.5-10, which switches lenses; 1.0 is the main lens. Lens buttons
+  are zoom presets. `facingMode: environment` does not always give it: an iPhone 11 (iOS 26.4) gave the
+  ultra-wide lens alone. `bestRear()` in `request.js` chooses; the id is kept under `cam.rear`.
 - Formats are de-duplicated per frame size, so 30 fps is the usual maximum (sometimes 60); no 120/240.
 - `MediaRecorder` writes fragmented MP4; its first data arrives about two seconds in (hence
   `STALL_MS`). Front-camera recordings can come out sideways (WebKit bug 323550), so front video is
@@ -115,6 +119,10 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 - Only `texImage2D` from a `<video>` or a `VideoFrame` stays on the graphics processor. Drawing in the
   background, or after memory ran out, is dropped **without an error**: every result is checked before it
   replaces anything (size in the file, a number drawn last, comparison with the plain picture).
+- The camera, every canvas and WebGL live in one GPU process. When iOS ends it, all contexts are lost, every canvas turns
+  black **without an error** and the camera is muted; after more than two such ends within 30 s WebKit ends the page as well. So
+  no black file is stored unless the scene was black (`develop()`), the live blur rests while a portrait is made, and a loss
+  during a photo is noted (`stillCounts()` in `request.js`): next time plain frame first and less at once, then without that engine.
 - `canvas.toBlob` holds up the page; encoding belongs in a worker (`OffscreenCanvas`, iOS 17).
 - The front camera at 4032x3024 can take the page down (bug 321307); see `cam.front.risky` in `request.js`.
 - A camera that was off for more than a minute is only reopened without a question inside a finished tap.
@@ -126,6 +134,15 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 - A muted or ended camera track after an interruption is normal; see `reviveCamera()`.
 - Not possible from a web page: Spatial, Live Photos, ProRAW/HEIF/48 MP, Action mode, writing to
   the photo library (saving goes through the share sheet).
+
+## Seen on a real phone
+
+From the owner's diagnostics: iPhone 11 (4 GB), iOS 26.4, version 2.4.0.
+
+- Camera, canvases and WebGL live in one graphics process. Every portrait at 12 MP ended it (`graphics context lost`, `track muted`),
+  and what lay in a canvas was gone: a black photo of 189 KB. A JPEG with 4 bytes for each 16x16 block is one single colour.
+- Opening a camera takes 600 to 900 ms, changing a running one 380 to 440 ms (once 770). The shutter takes 1 ms, a single
+  12 MP frame is stored after 0.4 s. The live blur ran at 19 to 26 pictures a second.
 
 ## Tests
 
@@ -143,11 +160,11 @@ Set `CHROME_PATH` if the tests should use a specific Chrome binary.
 | `t8` | Storage that hangs, is slow or drops; slow developing; instant stop; legacy import |
 | `t9` | Offline start and use, switching to a new build (rebuilds the tree, then restores it) |
 | `t10` | Wide-screen layout (desktop), and that phones do not get it |
-| `t11` | Photo engine inside the app: tap, series, switching, engine that dies, memory, trust |
+| `t11` | Photo engine inside the app: tap, series, switching, engine that dies, lost canvases and contexts, memory, trust |
 | `t12` | Gallery and viewer: gestures, keys, new versions of a capture, several at once, share sheet cases, focus |
 | `t13` | Enhance: camera path, noisy clips with known truth, lost encoder or graphics context, the row in the viewer |
 | `t14` | Photo engine alone: right pictures, noise, moving things, every way it can fail, memory |
-| `t15` | Camera: mode change without reopening, early request, camera that hangs, front camera, pinch, battery, system photos |
+| `t15` | Camera: which rear camera, mode change without reopening, early request, camera that hangs, front camera, pinch, battery, system photos |
 | `t16` | QR codes in the worker, the banner, the offer of Night |
 | `t17` | MP4 writer, tidying, starting, cancelling and leaving a recording, front camera |
 | `t18` | Pano with a camera that turns in a hand |
@@ -168,6 +185,8 @@ Passing here means the logic is right in Chrome; it does not prove iPhone behavi
 - 2.3: offline (service worker).
 - 2.4: photo engine (merged frames), Portrait of anything, Enhance for videos, rescue of cut-off
   recordings, camera that keeps running between the modes, viewer gestures, icon.
+- 2.4.1: after the first report from a real iPhone: Portrait with 5 MP, front video with 1080p at most, the rear camera with the
+  main lens, no black photo without a word, camera and photo engine back after iOS has ended its graphics process.
 
 ## Ideas discussed, not built
 

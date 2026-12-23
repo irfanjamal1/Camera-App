@@ -291,35 +291,45 @@ export function compileBurst(g) {
   return p;
 }
 
+const MOVED = 110; // coarse difference in the statistics, about 6 of 255 levels: no noise is that coarse and that strong
+
 /**
  * Noise level per brightness step from block statistics of a difference image.
- * @returns {number[][]} [fine, coarse, colour] for every step, as standard deviations of the difference
+ * @returns {number[][] & {lost: number}} [fine, coarse, colour] for every step, as standard deviations of the difference; lost: steps
+ *          that say nothing about noise, because most of them has moved
  */
 export function noiseLevels(px) {
   const lists = Array.from({ length: BINS }, () => [[], [], []]);
+  const moved = new Array(BINS).fill(0);
   for (let i = 0; i < px.length; i += 4) {
     const l = px[i + 3];
     if (l < 3 || l > 250) continue; // clipped areas have no noise to measure
-    for (let c = 0; c < 3; c++) lists[(l * BINS) >> 8][c].push(px[i + c]);
+    const step = (l * BINS) >> 8;
+    for (let c = 0; c < 3; c++) lists[step][c].push(px[i + c]);
+    if (px[i + 1] > MOVED) moved[step]++;
   }
   // Cameras hand out whole numbers, and phones smooth colour until little but the rounding is left. Differences of that
   // size are no sign of motion, however quiet most of the picture is.
   const floor = [0.0012, 0.0008, 0.002];
-  const out = lists.map((step) => step.map((v, c) => {
+  // With more than this TRUST could reject nothing any more: it needs 4.2 times the noise, and DIFF ends at 0.1245.
+  const most = [0.029, 0.0127, 0.029]; // coarse noise is always far weaker
+  const out = lists.map((step, b) => step.map((v, c) => {
     if (v.length < 24) return NaN;
+    const part = moved[b] / v.length;
+    if (part > 0.6) return Infinity; // says nothing about noise, see below
     v.sort((a, b) => a - b);
-    const m = v[Math.floor(v.length * 0.3)] / 255; // blocks with motion are at the other end
-    return Math.max(floor[c], ((m * m) / 8) * 1.2533 * 1.08); // undo the encoding; mean deviation -> standard deviation
+    const m = v[Math.floor(v.length * 0.3 * (1 - 1.5 * part))] / 255; // blocks with motion are at the other end
+    return Math.min(most[c], Math.max(floor[c], ((m * m) / 8) * 1.2533 * 1.08)); // undo the encoding; mean deviation -> standard deviation
   }));
-  const rows = fillGaps(out, 0.01);
-  // When most of a step has moved further than the search reaches, the value above is motion. Kept below what TRUST can
-  // still tell apart (DIFF ends at 0.1245), or everything would be let in and the photo become a multiple exposure.
+  // Where most of a step has moved, further than the search reaches, its differences are motion and not noise. Taken for noise
+  // they would let everything in: a multiple exposure. Such a step gets the lowest level of the others.
+  const lost = out.filter((row) => row[0] === Infinity).length;
   for (let c = 0; c < 3; c++) {
-    const top = Math.min(0.029, Math.max(0.012, 2.5 * Math.min(...rows.map((row) => row[c]))));
-    for (const row of rows) row[c] = Math.min(row[c], top);
+    const known = out.map((row) => row[c]).filter(Number.isFinite);
+    for (const row of out) if (row[c] === Infinity) row[c] = known.length ? Math.min(...known) : 0.006;
   }
-  for (const row of rows) row[2] = Math.max(row[2], row[0] / 2); // noise in the brightness disturbs the colour too
-  return out;
+  for (const row of fillGaps(out, 0.01)) row[2] = Math.max(row[2], row[0] / 2); // noise in the brightness disturbs the colour too
+  return Object.assign(out, { lost });
 }
 
 export class Burst {
@@ -444,11 +454,13 @@ export class Burst {
     g.pass(p.diff, diff, { ...at, u_ref: ref.y, u_cur: part.y, u_refC: ref.c, u_curC: part.c, u_drift: drift });
     g.pass(p.down, quarter, { u_t: diff });
     g.pass(p.down, wide, { u_t: quarter });
-    if (!this.sigma) {
+    if (!this.sigma || this.sigma.lost) {
       const stats = g.texture(W / 16, H / 16, 'rgba8', true);
       g.pass(p.stats, stats, { u_diff: diff, u_wide: wide });
-      this.sigma = noiseLevels(await g.read(stats));
+      const levels = noiseLevels(await g.read(stats));
       g.free(stats);
+      // What had moved in one frame, say because the phone was not held still yet, may tell in the next.
+      if (!this.sigma || levels.lost < this.sigma.lost) this.sigma = levels;
     }
     const raw = g.texture(W / 2, H / 2, 'r8');
     const trust = g.texture(W / 2, H / 2, 'r8');
@@ -460,7 +472,7 @@ export class Burst {
       const dc = g.texture(W / 2, H / 2, 'rg16f');
       g.pass(p.residueY, dy, { ...at, u_ref: ref.y, u_cur: part.y, u_trust: trust });
       g.pass(p.residueC, dc, { ...at, u_refC: ref.c, u_curC: part.c, u_trust: trust });
-      this.bands = await differenceBands(g, dy, dc, ref.l[ref.l.length - 1]);
+      this.bands = await differenceBands(g, dy, dc, ref.l[ref.l.length - 1], trust); // null: nothing stood still, the next frame may do
     }
     g.pass(p.addY, this.sumY, { ...at, u_cur: part.y, u_trust: trust, u_drift: drift, u_weight: weight }, true);
     g.pass(p.addC, this.sumC, { ...at, u_curC: part.c, u_trust: trust, u_weight: weight }, true);
@@ -469,7 +481,7 @@ export class Burst {
 
   /** Noise of a single frame at medium brightness, in 0..255: decides how many frames are worth taking. */
   get grain() {
-    return this.bands ? this.bands.y[3][0] * 255 : 0;
+    return this.bands ? this.bands.grain * 255 : 0;
   }
 
   /** Give back everything that is still held. */

@@ -207,6 +207,11 @@ export class LiveView {
     if (this.onBroken) this.onBroken(why);
   }
 
+  /** Nothing is drawn for a while: what is large is given back. Just go on with draw(). */
+  rest() {
+    if (!this.closed && this.engine.rest) this.engine.rest();
+  }
+
   /** A copy of the picture on the canvas (its owner frees it), or null when there is none. */
   snapshot() {
     if (!this.frames || this.closed || this.engine.lost) return null;

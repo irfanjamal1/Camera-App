@@ -48,7 +48,7 @@ try {
   t = Date.now();
   await shutter(page); await waitCount(page, 4, 90000); await waitIdle(page, 90000);
   recs = await records(page);
-  check('portrait saved at 12 MP', recs[0].mode === 'portrait' && recs[0].w === 3024 && recs[0].h === 4032, JSON.stringify(recs[0]) + ' ' + (Date.now() - t) + ' ms');
+  check('portrait saved at its 5 MP', recs[0].mode === 'portrait' && recs[0].w === 1920 && recs[0].h === 2560, JSON.stringify(recs[0]) + ' ' + (Date.now() - t) + ' ms');
   await dump(page, recs[0].id, 'out-portrait-12mp.jpg');
 
   console.log('T42 full-resolution night');

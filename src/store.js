@@ -39,6 +39,7 @@ const state = {
 const live = new Map(); // uid -> record held in memory (being written, or could not be written)
 const gone = new Set(); // uids deleted while their write was still in flight
 const removed = new Set(); // uids deleted since the app started: a better version that comes late must not bring them back
+const owed = new Set(); // those of them that may still be on the disk, because it did not answer
 let wipes = 0; // how often everything was deleted
 let known = new Map(); // uid -> what the disk held when it was last read, used while a long write keeps reads waiting
 let listings = 0; // reads of everything that are running
@@ -52,7 +53,9 @@ let hooks = {
 };
 let writeChain = Promise.resolve();
 let wipedTo = ''; // 'Delete all' was asked while the disk did not answer: what has a smaller uid goes when it does
+let wipedAtStart = ''; // the same, from the last time the app was open
 const WIPED = 'cam.wiped'; // the same for the next start (local storage)
+const OWED = 'cam.deleted'; // and what is in `owed`
 let pendingWrites = 0;
 let uidSeq = 0;
 let changeTimer = 0;
@@ -78,6 +81,9 @@ function makeUid(created) {
 
 /** Deleted, but its row may still be on the disk for a moment, or until the disk answers again. */
 const deleted = (uid) => gone.has(uid) || removed.has(uid) || uid < wipedTo;
+
+/** For the pieces of a recording: was it deleted, now or when the app was last open? Then they must not bring it back. */
+export const wasDeleted = (uid) => deleted(uid) || uid < wipedAtStart;
 
 const timeoutError = (what) => Object.assign(new Error(what + ' did not respond'), { timeout: true });
 
@@ -226,7 +232,7 @@ function toMemory(reason) {
 }
 
 /** Is there something the disk should have by now? */
-const behind = () => !!wipedTo || [...live.values()].some((r) => r.memOnly && !r.writing);
+const behind = () => !!wipedTo || owed.size > 0 || [...live.values()].some((r) => r.memOnly && !r.writing);
 
 /** The disk answered after all: write out whatever was kept in memory. */
 function recover(why) {
@@ -235,9 +241,31 @@ function recover(why) {
   state.mode = 'disk';
   state.reason = '';
   state.failures = 0;
-  if (wipedTo) wipe();
-  for (const rec of live.values()) if (rec.memOnly && !rec.writing) queueWrite(rec);
+  catchUp();
   changed();
+}
+
+/** Tell the disk what it has missed: first what was deleted, then what was captured. */
+function catchUp() {
+  if (wipedTo) wipe();
+  if (owed.size) {
+    const uids = [...owed];
+    tx('readwrite', (s) => uids.forEach((uid) => s.delete(uid)), LIMITS.write).then(
+      () => owe(uids, false),
+      (e) => log('storage: delete', e)
+    );
+  }
+  writeOut();
+}
+
+function writeOut() {
+  for (const rec of live.values()) if (rec.memOnly && !rec.writing) queueWrite(rec);
+}
+
+/** These are deleted, but the disk has not said so (yes), or it has now (no). Noted for the next start as well. */
+function owe(uids, yes) {
+  for (const uid of uids) yes ? owed.add(uid) : owed.delete(uid);
+  note(OWED, owed.size ? JSON.stringify([...owed]) : '');
 }
 
 /** Carry out a 'Delete all' that the disk did not hear of. Until that has worked nothing of it is shown, see deleted(). */
@@ -247,17 +275,18 @@ function wipe() {
     () => {
       if (wipedTo !== to) return; // asked once more meanwhile
       wipedTo = '';
-      note(null);
+      note(WIPED, '');
+      writeOut();
     },
     (e) => log('storage: wipe', e)
   );
 }
 
-/** Remember a 'Delete all' for the next start. */
-function note(time) {
+/** Remember something for the next start. */
+function note(key, value) {
   try {
-    if (time) localStorage.setItem(WIPED, String(time));
-    else localStorage.removeItem(WIPED);
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
   } catch {
     /* no local storage: then only this page knows */
   }
@@ -330,7 +359,8 @@ async function writeOne(rec) {
     live.delete(rec.uid);
     return;
   }
-  if (state.mode === 'memory') {
+  // A 'Delete all' that is still to be carried out would take an earlier capture along: that one is written after it.
+  if (state.mode === 'memory' || rec.uid < wipedTo) {
     rec.memOnly = true;
     return;
   }
@@ -346,21 +376,32 @@ async function writeOne(rec) {
     for (const r of live.values()) if (r.memOnly && !r.refused && !r.writing) queueWrite(r); // the disk works: catch up
     if (gone.has(rec.uid)) {
       gone.delete(rec.uid);
-      await tx('readwrite', (s) => s.delete(rec.uid), LIMITS.read).catch((e) => log('storage: delete', e));
+      await tx('readwrite', (s) => s.delete(rec.uid), LIMITS.read).catch((e) => {
+        log('storage: delete', e);
+        owe([rec.uid], true);
+      });
     }
   } catch (e) {
     rec.memOnly = true;
     log('storage: could not write a capture to disk', e);
+    if (gone.has(rec.uid)) owe([rec.uid], true); // a write that ran out of time can still land after the delete
     const full = !!e && e.name === 'QuotaExceededError';
-    if (full || refusesFiles(e)) {
-      // The disk answers, it only does not take this one. Everything else goes on as before; this one is tried again by retry().
+    // The disk answers, it only does not take this one. Everything else goes on as before; this one is tried again by retry().
+    const refused = () => {
       const what = 'This ' + (rec.type === 'video' ? 'video' : 'photo');
-      if (!rec.refused) hooks.onNotice((full ? 'Storage is full. ' + what + ' is' : what + ' could not be stored and is') + ' kept only until the app closes: save it now.');
+      if (!rec.refused && !gone.has(rec.uid)) hooks.onNotice((full ? 'Storage is full. ' + what + ' is' : what + ' could not be stored and is') + ' kept only until the app closes: save it now.');
       rec.refused = true;
+    };
+    if (full || refusesFiles(e)) return refused();
+    state.failures++;
+    if (e && e.timeout) return toMemory(errText(e));
+    if (state.failures < 2 && !rec.failed) {
+      rec.failed = true;
+      setTimeout(retry, LIMITS.read); // may have been a passing trouble; if not, the user has to know
       return;
     }
-    state.failures++;
-    if ((e && e.timeout) || state.failures >= 2) toMemory(errText(e));
+    // For a reason not known here. As long as the disk can be read, the captures on it stay in the gallery.
+    await tx('readonly', (s) => s.count(), patience()).then(refused, () => toMemory(errText(e)));
   }
 }
 
@@ -381,15 +422,16 @@ export function init(h = {}) {
   hooks = { ...hooks, ...h };
   try {
     const time = Math.floor(Number(localStorage.getItem(WIPED)));
-    if (time > 0) wipedTo = stamp(Math.min(time, Date.now()));
+    if (time > 0) wipedAtStart = wipedTo = stamp(Math.min(time, Date.now()));
+    for (const uid of JSON.parse(localStorage.getItem(OWED)) || []) if (typeof uid === 'string') removed.add(uid) && owed.add(uid);
   } catch {
-    /* no local storage */
+    /* no local storage, or damaged */
   }
   openDb().then(
     () => {
       if (state.mode === 'starting') state.mode = 'disk';
       log('storage: disk ready in ' + state.openMs + ' ms');
-      if (wipedTo) wipe();
+      catchUp();
       changed();
       sweep().catch((e) => log('storage: sweep', e));
       importLegacy().catch((e) => log('storage: legacy import', e));
@@ -408,6 +450,7 @@ export function add(record, uid) {
   rec.id = rec.uid;
   if (!rec.size && rec.blob) rec.size = rec.blob.size;
   removed.delete(rec.uid);
+  if (owed.has(rec.uid)) owe([rec.uid], false);
   live.set(rec.uid, rec);
   if (state.mode === 'memory') {
     rec.memOnly = true;
@@ -505,6 +548,9 @@ export async function get(uid) {
   }
 }
 
+/** Is there such a capture? Throws when the disk does not say. */
+export const has = async (uid) => !!(await read(uid));
+
 /** Remove a capture, or several at once. @param {string | string[]} uids */
 export async function del(uids) {
   const list = [].concat(uids);
@@ -527,7 +573,11 @@ export async function del(uids) {
         for (const uid of list) removed.delete(uid); // still there
         throw e;
       }
+      owe(list, true);
     }
+  } else {
+    owe(list, true);
+    retry();
   }
   changed();
 }
@@ -541,7 +591,7 @@ export async function clear() {
   if (state.mode === 'memory') {
     const now = Date.now();
     wipedTo = stamp(now);
-    note(now);
+    note(WIPED, String(now));
     retry();
   } else await tx('readwrite', (s) => s.clear(), patience(true));
   changed();

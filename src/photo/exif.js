@@ -175,8 +175,17 @@ async function open(blob, n) {
   }
 }
 
-/** Width and height as the file itself has them; null when it cannot be read. */
-export const jpegSize = (blob) => open(blob, Math.min(blob.size, 4096)).then(({ r }) => ({ w: r.w, h: r.h }), () => null);
+/** Width and height as the file itself has them; null when it cannot be read. A PNG is understood as well, see file.js. */
+export async function jpegSize(blob) {
+  try {
+    const v = new DataView(await blob.slice(0, 24).arrayBuffer());
+    if (v.getUint32(0) === 0x89504e47 && v.getUint32(12) === 0x49484452) return { w: v.getUint32(16), h: v.getUint32(20) }; // PNG, IHDR
+    const { r } = await open(blob, Math.min(blob.size, 4096));
+    return { w: r.w, h: r.h };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The same JPEG with its capture date. The image data stays byte for byte as it was.

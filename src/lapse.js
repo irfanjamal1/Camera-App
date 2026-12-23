@@ -51,8 +51,8 @@ export class Steady {
 
 export class Lapse {
   /**
-   * @param {{video: HTMLVideoElement, interval: number, mirror?: boolean,
-   *          onTick?: (frames: number, outSeconds: number) => void, onLimit?: () => void}} o
+   * @param {{video: HTMLVideoElement, interval: number, created?: number, mirror?: boolean,
+   *          onTick?: (frames: number, outSeconds: number) => void, onLimit?: (e?: Error) => void}} o created: when it began (ms), goes into the file
    */
   constructor(o) {
     this.o = o;
@@ -67,7 +67,7 @@ export class Lapse {
     const { w, h } = fitDims(v.videoWidth, v.videoHeight, 1920);
     this.canvas = makeCanvas(w, h);
     this.ctx = this.canvas.getContext('2d', { alpha: false });
-    this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 5.5) });
+    this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 5.5), created: this.o.created });
     if (this.aborted) {
       this.abort();
       throw new Error('Cancelled');
@@ -145,8 +145,8 @@ export class Lapse {
 
 export class SloMo {
   /**
-   * @param {{video: HTMLVideoElement, factor: number, mirror?: boolean,
-   *          onTick?: (realSeconds: number) => void, onLimit?: () => void}} o
+   * @param {{video: HTMLVideoElement, factor: number, created?: number, mirror?: boolean,
+   *          onTick?: (realSeconds: number) => void, onLimit?: (e?: Error) => void}} o created: when it began (ms), goes into the file
    */
   constructor(o) {
     this.o = o;
@@ -169,7 +169,7 @@ export class SloMo {
     this.pctx = this.prev.getContext('2d', { alpha: false });
     this.cctx = this.cur.getContext('2d', { alpha: false });
     this.octx = this.out.getContext('2d', { alpha: false });
-    this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 7) });
+    this.enc = await Mp4Encoder.create({ width: w, height: h, fps: OUT_FPS, bitrate: Math.round(w * h * 7), created: this.o.created });
     if (this.aborted) {
       this.abort();
       throw new Error('Cancelled');
@@ -253,7 +253,7 @@ export class SloMo {
       log('slomo frame', e);
       this.error = e;
       this.running = false;
-      this.o.onLimit && this.o.onLimit();
+      this.o.onLimit && this.o.onLimit(e);
     }
   }
 

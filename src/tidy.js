@@ -111,7 +111,7 @@ export async function tidy(blob, opt = {}) {
     size: idx.map((i) => v.size[i]), key: idx.map((i) => v.key[i]), off: idx.map((i) => v.off[i]),
     dur: byRank.map((x, i) => (i + 1 < n ? byRank[i + 1] - x : step)), cts, mediaTime: ahead, play: byRank[n - 1] + step,
   }];
-  if (mp4.audio) tracks.push(passthroughAudio(blob, mp4.audio, priming(opt)));
+  if (mp4.audio) tracks.push(passthroughAudio(mp4.audio, priming(opt)));
   const duration = tracks[0].play / VTS;
   if (opt.seconds && duration > opt.seconds * 1.1 + 3) throw new Error('it would play longer than it was recorded');
   if (opt.seconds && duration < opt.seconds * 0.8 - 3) throw new Error('a part of the recording was not found');

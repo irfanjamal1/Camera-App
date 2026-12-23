@@ -243,7 +243,7 @@ const preview = async () => {
   const before = await held();
   await setMode(page, 'photo');
   const after = await held();
-  check('picture memory is given back', before.textures > 5 && before.canvas > 500 && after.textures === 0 && after.canvas <= 2, JSON.stringify([before, after]));
+  check('picture memory is given back', before.textures > 2 && before.canvas > 500 && after.textures === 0 && after.canvas <= 2, JSON.stringify([before, after]));
   await astronaut(page);
   await setMode(page, 'portrait');
   await blurred(page);

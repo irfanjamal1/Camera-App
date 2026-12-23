@@ -57,7 +57,7 @@ function draw() {
   row.hidden = !rec || rec.type !== 'video';
   if (row.hidden) return;
   const job = jobs.find((j) => j.uid === rec.uid);
-  const now = job ? (job === jobs[0] ? 'busy' : 'waiting') : rec.original ? 'done' : 'new';
+  const now = rec.original ? 'done' : job ? (job === jobs[0] ? 'busy' : 'waiting') : 'new'; // done: also while it is still being written
   if (now !== drawn) {
     drawn = now;
     const pill = (text, fn) => el('button', { class: 'pill', text, on: { click: fn } });
@@ -66,7 +66,7 @@ function draw() {
     else if (now === 'done') row.replaceChildren(el('div', { class: 'seg', role: 'group', 'aria-label': 'Compare' }, version('Original', true), version('Enhanced', false)), pill('Undo', undo));
     else row.replaceChildren(el('span', { class: 'share', role: 'progressbar', 'aria-label': 'Enhancing', 'aria-valuemin': 0, 'aria-valuemax': 100 }), pill('Cancel', () => cancel(rec.uid)));
   }
-  if (job) {
+  if (job && now !== 'done') {
     const percent = Math.floor(job.share * 100);
     const text = now === 'waiting' ? 'Waiting' : job.paused ? 'Paused at ' + percent + '%' : 'Enhancing ' + percent + '%' + (job.left ? ' \u00b7 ' + job.left + ' min left' : '');
     row.firstChild.textContent = text;
@@ -92,6 +92,7 @@ async function undo() {
   if (!(await ask('Go back to the original? The enhanced version is deleted.', 'Go back', 'Cancel', true))) return;
   try {
     await patient(() => store.replace(r.uid, { blob: r.original, original: null }), 4);
+    cancel(r.uid); // where the enhanced file is still being written, or the next start would make it again
   } catch (e) {
     log('enhance: undo', e);
     toast('That did not work just now. Try again in a moment.', 4000);
@@ -212,13 +213,13 @@ async function read(uid) {
 /** Ask the store until the disk answers: while a long recording is being written, reads take too long. Counted, because time in the background is no time. */
 async function patient(request, times = ASK_AGAIN, signal = null) {
   for (let i = 1; ; i++) {
+    if (signal && signal.aborted) throw new DOMException('cancelled', 'AbortError');
     try {
       return await request();
     } catch (e) {
       if (e.code !== 'unread' || i >= times) throw e;
     }
     await sleep(2000);
-    if (signal && signal.aborted) throw new DOMException('cancelled', 'AbortError');
   }
 }
 
@@ -272,6 +273,8 @@ async function enhanceOne(job) {
   freeCanvas(first);
   old = await patient(() => store.replace(job.uid, { blob, thumb, original: old.blob }), ASK_AGAIN, signal);
   if (!old) return;
+  await store.settled(); // until it is on the disk the note stays, so a page that ends now starts it again
+  if (signal.aborted) return; // undone meanwhile
   perf('enhance', { total: performance.now() - t0, frames: stats.frames, fps: (stats.frames * 1000) / stats.total, crop: stats.crop.toFixed(3), errors: stats.decoderErrors + '/' + stats.encoderErrors + '/' + stats.graphicsErrors, rests: stats.rests });
   if (!rec || rec.uid !== job.uid) toast('Video enhanced');
 }

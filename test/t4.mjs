@@ -17,6 +17,7 @@ try {
   const FLAT = [0.52, 0.3, 0.14, 0.1]; // smooth part of the scene: its variation is almost all noise
   const single = await patchStats(page, recs[0].id, FLAT);
   await dump(page, recs[0].id, 'out-night-single.jpg');
+  await page.waitForFunction(() => window.__cam.engine.ready, null, { timeout: 60000 }); // before that Night is the older one, see T15c
   await setMode(page, 'night');
   await page.evaluate(() => { window.__mock.applied.length = 0; });
   await shutter(page);
@@ -41,15 +42,20 @@ try {
     const bmp = await createImageBitmap(rec.blob);
     const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
     const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(bmp, 0, 0);
-    // horizontal profile across the right edge of the red block (x = 0.28 W) at y = 0.11 H
-    const y = Math.round(0.11 * c.height), x0 = Math.round(0.28 * c.width) - 20;
-    const d = ctx.getImageData(x0, y, 40, 1).data;
-    const prof = []; for (let i = 0; i < 40; i++) prof.push(d[i * 4] - d[i * 4 + 2]); // red minus blue
-    let maxStep = 0; for (let i = 3; i < 40; i++) maxStep = Math.max(maxStep, Math.abs(prof[i] - prof[i - 3]));
-    return { maxStep, span: Math.max(...prof) - Math.min(...prof) };
+    // horizontal profiles across the right edge of the red block (x = 0.28 W), from y = 0.07 H to 0.15 H; the middle one of 41 rows
+    // counts, because the noise in a single row can go either way
+    const rows = [];
+    for (let k = 0; k <= 40; k++) {
+      const d = ctx.getImageData(Math.round(0.28 * c.width) - 20, Math.round((0.07 + k * 0.002) * c.height), 40, 1).data;
+      const prof = []; for (let i = 0; i < 40; i++) prof.push(d[i * 4] - d[i * 4 + 2]); // red minus blue
+      let maxStep = 0; for (let i = 3; i < 40; i++) maxStep = Math.max(maxStep, Math.abs(prof[i] - prof[i - 3]));
+      rows.push({ maxStep, span: Math.max(...prof) - Math.min(...prof) });
+    }
+    return rows.sort((a, b) => a.maxStep / a.span - b.maxStep / b.span)[20];
   }, id);
   const edge = await edgeOf(night.id);
-  check('edges stay sharp (frames aligned, not smeared)', edge.maxStep > edge.span * 0.6, JSON.stringify(edge));
+  // By the shake alone good photos lie between 0.58 and 0.77, frames put together without being aligned between 0.34 and 0.53.
+  check('edges stay sharp (frames aligned, not smeared)', edge.maxStep > edge.span * 0.55, JSON.stringify(edge));
 
   console.log('T15b night without the photo engine, while the camera still follows the fingers');
   await page.evaluate(() => {
@@ -121,12 +127,15 @@ try {
     return { rec, cmp: await compareWithScene(page, rec.id, startX, endX), shot, endX };
   }
 
+  // The likeness of the whole does not notice a strip without a picture, or one that sits a little too low.
+  const joined = ({ jump: j, black }) => check('no strip is missing or out of place', j.n > 60 && j.p95 < 2 && j.max < 4 && black === 0, JSON.stringify([j, black]));
   let r = await sweep(900, 330, 6000);
   (await import('node:fs')).writeFileSync('shot-pano.png', r.shot);
   await dump(page, r.rec.id, 'out-pano-right.jpg');
   console.log('   rightward:', JSON.stringify(r.cmp));
   check('rightward sweep: stitched width matches the distance moved', Math.abs(r.cmp.w - r.cmp.expect) < r.cmp.expect * 0.03, r.cmp.w + ' vs ' + r.cmp.expect);
   check('rightward sweep: picture matches the real scene', r.cmp.zncc > 0.9, String(r.cmp.zncc));
+  joined(r.cmp);
   check('pano saved with mode pano', r.rec.mode === 'pano' && r.rec.mime === 'image/jpeg');
 
   r = await sweep(4000, -330, 6000);
@@ -134,10 +143,13 @@ try {
   console.log('   leftward:', JSON.stringify(r.cmp));
   check('leftward sweep: width matches', Math.abs(r.cmp.w - r.cmp.expect) < r.cmp.expect * 0.03, r.cmp.w + ' vs ' + r.cmp.expect);
   check('leftward sweep: picture matches', r.cmp.zncc > 0.9, String(r.cmp.zncc));
+  joined(r.cmp);
 
   r = await sweep(1300, 300, 5000, 40);
   await dump(page, r.rec.id, 'out-pano-drift.jpg');
   console.log('   with vertical drift:', JSON.stringify(r.cmp));
+  check('and matches the scene', Math.abs(r.cmp.w - r.cmp.expect) < r.cmp.expect * 0.03 && r.cmp.zncc > 0.9, JSON.stringify([r.cmp.w, r.cmp.expect, r.cmp.zncc]));
+  joined(r.cmp);
   check('sweep with vertical drift still stitches and crops the uneven edge', r.cmp.w > 1800 && r.cmp.h < 1280 && r.cmp.h > 1100, r.cmp.w + 'x' + r.cmp.h);
 
   console.log('T16b pano without moving');

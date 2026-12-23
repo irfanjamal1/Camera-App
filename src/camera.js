@@ -1,9 +1,9 @@
 // Camera stream management: opening the right camera, zoom (lens switching), torch, white balance.
 //
 // iOS notes (verified against WebKit's capture source for iOS 26):
-//  * facingMode "environment" selects the virtual multi-lens camera when the phone has one. Its zoom
-//    range starts at 0.5 (ultra-wide), 1.0 is the main lens, and iOS switches to the telephoto lens on
-//    its own as zoom increases. So zoom presets double as lens buttons.
+//  * The virtual multi-lens camera is the one to have, but facingMode "environment" does not always give it
+//    (see bestRear in request.js). Its zoom range starts at 0.5 (ultra-wide), 1.0 is the main lens, and iOS
+//    switches to the telephoto lens on its own as zoom increases. So zoom presets double as lens buttons.
 //  * Constraints are given in sensor (landscape) terms; iOS rotates frames to match how the UI is held.
 //  * getSettings() can lag behind the picture, so layout always reads video.videoWidth/Height instead.
 //  * Capabilities exposed: zoom, torch, whiteBalanceMode. Focus/exposure/ISO are not exposed to web pages.
@@ -12,7 +12,7 @@
 //    wrong lens or rate could stay without a sign of it. There, and in other browsers, it is opened again.
 
 import { Queue, clamp, log, nextFrame, sleep, withTimeout } from './util.js';
-import { QUIET, canRetune, constraints, isFrontRisk, note, sizeConstraints, watchFront } from './request.js';
+import { FULL, QUIET, bestRear, canRetune, constraints, isFrontRisk, keepRear, note, rearCamera, sizeConstraints, supported, watchFront } from './request.js';
 
 // A camera setting that never answers must not hold up everything queued behind it.
 const APPLY_MS = 3000;
@@ -22,6 +22,8 @@ const RETUNE_MS = 2000;
 const ASK_MS = 8000;
 // An answer faster than this came without a question on the screen: nobody reads and taps that quickly.
 const QUIET_MS = 1200;
+// The list of the cameras has this long; without it the camera that is open stays.
+const LIST_MS = 1500;
 const apply = (track, constraints) => withTimeout(track.applyConstraints(constraints), APPLY_MS, 'Camera setting');
 
 function waitForVideo(video, ms = 4000) {
@@ -195,8 +197,9 @@ export class Camera {
       let usedDevice = false;
       for (let i = 0; i < attempts.length; i++) {
         try {
-          stream = await this._ask(attempts[i], gen, i === 0 ? early : null);
+          const got = await this._ask(attempts[i], gen, i === 0 ? early : null);
           usedDevice = !!(opts.deviceId && i === 0);
+          stream = i === (opts.deviceId ? 1 : 0) ? await this._rightLens(got, opts, gen) : got;
           break;
         } catch (e) {
           lastErr = e;
@@ -329,6 +332,61 @@ export class Camera {
         }
       );
     });
+  }
+
+  /**
+   * "Automatic" is not always answered with the right rear camera. If there is a better one, open that instead. It is
+   * looked for only on iOS (17 and later: before that cameras do not tell their zoom), and only until the answer is known.
+   */
+  async _rightLens(stream, opts, gen) {
+    const can = supported();
+    if (opts.facing !== 'environment' || !can.zoom || can.pan || this._noList) return stream;
+    let id = '';
+    let best = '';
+    try {
+      const track = stream.getVideoTracks()[0];
+      const now = track.getSettings();
+      if (now.facingMode !== 'environment' || !now.deviceId) return stream;
+      if (now.deviceId === rearCamera()) {
+        if (now.deviceId === this._trying) keepRear(now.deviceId); // it came late, but it came
+        return stream;
+      }
+      id = now.deviceId;
+      const { zoom, width, height } = track.getCapabilities();
+      // With several lenses and the full photo size there is nothing better. Otherwise the list tells.
+      if (zoom && zoom.min < 1 && width && height && width.max * height.max >= FULL) best = id;
+      else {
+        const list = await withTimeout(this.devices(), LIST_MS, 'List of cameras');
+        best = bestRear(list, id);
+        log('rear camera', { got: track.label, better: best && best !== id ? list.find((d) => d.deviceId === best).label : 'none' });
+      }
+    } catch (e) {
+      log('list of cameras', e);
+      this._noList = true; // do not wait for it with every opening
+    }
+    if (!best || gen !== this._gen) return stream;
+    if (best === id) {
+      keepRear(id);
+      return stream;
+    }
+    // Written down only when it has started: a camera that hangs or fails must not be the first one of every start.
+    this._trying = best;
+    keepRear(best, '');
+    stopAll(stream);
+    try {
+      stream = await this._ask(constraints({ ...opts, deviceId: '' }), gen);
+    } catch (e) {
+      if (gen !== this._gen) throw e;
+      if (e && e.name === 'TimeoutError') keepRear(best, id);
+      if (e && ['NotAllowedError', 'SecurityError', 'TimeoutError'].includes(e.name)) throw e;
+      log('better rear camera', e);
+      this._trying = '';
+      keepRear(id, ''); // it may have been a call or another app: the next start tries again
+      return this._ask(constraints({ ...opts, deviceId: '' }), gen);
+    }
+    // Asked for, but not given: do not try that with every start.
+    keepRear(stream.getVideoTracks()[0].getSettings().deviceId || best);
+    return stream;
   }
 
   /** A camera that was asked for before (by boot.js, or a request that ran out of time), if it is the wanted one. */

@@ -76,6 +76,8 @@ self.addEventListener('install', (event) => {
         throw new Error('the page belongs to another build');
       }
       await Promise.allSettled(extras().map((p) => store(cache, p))); // best effort; fetched on demand otherwise
+      // A build that was waiting already may have taken charge meanwhile, and that deletes every other cache (see 'activate').
+      if (!(await caches.has(CACHE))) throw new Error('the cache was deleted during the installation'); // the next check starts anew
     })()
   );
 });

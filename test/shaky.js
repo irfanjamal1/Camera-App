@@ -18,15 +18,17 @@ const brightness = (d, k) => 0.2126 * d[k] + 0.7152 * d[k + 1] + 0.0722 * d[k + 
 const canvasOf = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 const rms = (a) => Math.sqrt(a.reduce((s, x) => s + x * x, 0) / Math.max(1, a.length));
 
-function world() {
+/** fine: small patches everywhere, so that no place looks like another one near by */
+function world(fine = false) {
   const c = canvasOf(W + 2 * EDGE, H + 2 * EDGE), g = c.getContext('2d');
   let s = 7;
   const r = (a, b) => a + ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296) * (b - a);
   g.fillStyle = '#a0a59b';
   g.fillRect(0, 0, c.width, c.height);
-  for (let i = 0; i < 420; i++) { // nothing here is darker than 95: only the marks are
+  const [many, least, most] = fine ? [9000, 3, 14] : [420, 6, 46];
+  for (let i = 0; i < many; i++) { // nothing here is darker than 95: only the marks are
     g.fillStyle = `rgb(${r(100, 215) | 0},${r(105, 205) | 0},${r(100, 215) | 0})`;
-    g.fillRect(r(-20, c.width), r(-20, c.height), r(6, 46), r(6, 46));
+    g.fillRect(r(-20, c.width), r(-20, c.height), r(least, most), r(least, most));
   }
   g.translate(c.width / 2, c.height / 2);
   for (const [x, y, colour] of Object.values(FIELDS)) {
@@ -45,6 +47,8 @@ function world() {
   return c;
 }
 
+/** Out of a train window: so many pixels further with every picture. The scene starts again at its end. */
+const along = (scene, pass, i) => [(pass * i) % scene.width, 0, 0];
 const hand = (t) => [4 * Math.sin(6.9 * t) + 0.6 * Math.sin(23 * t + 1) + 0.1 * Math.sin(46 * t + 2), 3.2 * Math.sin(8.2 * t + 0.5) + 0.5 * Math.sin(27 * t) + 0.08 * Math.sin(51 * t + 1), 0.004 * Math.sin(5.6 * t) + 0.0007 * Math.sin(21 * t)]; // somebody walking
 
 /** Picture i as it would be without noise. */
@@ -54,14 +58,15 @@ function paint(g, scene, i, [x, y, a]) {
   g.translate(-x, -y);
   g.imageSmoothingQuality = 'high';
   g.drawImage(scene, -scene.width / 2, -scene.height / 2);
+  if (x > EDGE) g.drawImage(scene, scene.width / 2, -scene.height / 2);
   g.fillStyle = '#3caaeb';
   g.fillRect(carAt(i), LANE - CAR[1] / 2, CAR[0], CAR[1]);
   return g.getImageData(0, 0, W, H);
 }
 
 /** A recording like the phone's: H.264 Baseline, a key frame every second, AAC sound. */
-export async function record({ n = 60, tripod = false, noise = 7 } = {}) {
-  const c = canvasOf(W, H), g = c.getContext('2d', { willReadFrequently: true }), scene = world();
+export async function record({ n = 60, tripod = false, noise = 7, pass = 0 } = {}) {
+  const c = canvasOf(W, H), g = c.getContext('2d', { willReadFrequently: true }), scene = world(!!pass);
   const grain = new Float32Array(65536);
   for (let i = 0; i < 65536; i++) grain[i] = noise * Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(6.2832 * Math.random());
   const chunks = [];
@@ -69,7 +74,7 @@ export async function record({ n = 60, tripod = false, noise = 7 } = {}) {
   const enc = new VideoEncoder({ output: (x, m) => { const u = new Uint8Array(x.byteLength); x.copyTo(u); chunks.push({ u, key: x.type === 'key' ? 1 : 0 }); if (m && m.decoderConfig) config = m.decoderConfig; }, error: (e) => (failed = e) });
   enc.configure({ codec: 'avc1.42e01f', width: W, height: H, bitrate: 9e6, framerate: FPS, latencyMode: 'realtime', avc: { format: 'avc' } });
   for (let i = 0; i < n; i++) {
-    const p = paint(g, scene, i, tripod ? [0, 0, 0] : hand(i / FPS)), d = p.data;
+    const p = paint(g, scene, i, pass ? along(scene, pass, i) : tripod ? [0, 0, 0] : hand(i / FPS)), d = p.data;
     let k = (Math.random() * 65536) | 0;
     for (let q = 0; q < d.length; q += 4) {
       const v = grain[(k = (k + 1) & 65535)], j = k * 7;
@@ -114,11 +119,14 @@ async function beeps(seconds) {
 const hash = async (blob) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].slice(0, 8).map((x) => x.toString(16).padStart(2, '0')).join('');
 export { hash };
 
-/** What a video is like. In tripod shots also how far patches behind and on the thing that drives past are from the clean picture. */
-export async function look(blob, { tripod = false } = {}) {
+/**
+ * What a video is like. In tripod shots also how far patches behind and on the thing that drives past are from the clean picture;
+ * where everything passes by, how far the whole picture is (off).
+ */
+export async function look(blob, { tripod = false, pass = 0 } = {}) {
   const movie = await readMp4(blob), v = movie.video, a = movie.audio, plan = planFrames(v);
-  const g = canvasOf(W, H).getContext('2d', { willReadFrequently: true }), bare = canvasOf(W, H).getContext('2d', { willReadFrequently: true }), scene = tripod && world();
-  const marks = MARKS.map(() => []), level = [], noise = [], lines = [], colour = [[], [], []];
+  const g = canvasOf(W, H).getContext('2d', { willReadFrequently: true }), bare = canvasOf(W, H).getContext('2d', { willReadFrequently: true }), scene = (tripod || pass) && world(!!pass);
+  const marks = MARKS.map(() => []), level = [], noise = [], lines = [], white = [], off = [], colour = [[], [], []];
   let edge = 255, trail = 0, inside = 0, i = 0;
   const box = (d, x, y, w, h) => { // mean and spread of the brightness
     let s = 0, q = 0;
@@ -139,6 +147,7 @@ export async function look(blob, { tripod = false } = {}) {
         s += w; sx += w * x; sy += w * y;
       }
       marks[m].push([sx / s, sy / s]);
+      for (const [x, y] of [[-15, -15], [15, -15], [-15, 15], [15, 15]]) white.push(box(d, sx / s + x - 2, sy / s + y - 2, 5, 5).mean);
     });
     const at = ([x, y]) => [W / 2 + 1.03 * x - 20, H / 2 + 1.03 * y - 14, 40, 28];
     const grey = box(d, ...at(FIELDS.grey));
@@ -150,6 +159,11 @@ export async function look(blob, { tripod = false } = {}) {
     for (let c = 0; c < 3; c++) { let s = 0; for (let q = c; q < p.length; q += 4) s += p[q]; colour[c].push(s / (ow * oh)); }
     for (let x = 0; x + 16 <= W; x += 16) edge = Math.min(edge, box(d, x, 0, 16, 2).mean, box(d, x, H - 2, 16, 2).mean);
     for (let y = 0; y + 16 <= H; y += 16) edge = Math.min(edge, box(d, 0, y, 2, 16).mean, box(d, W - 2, y, 2, 16).mean);
+    if (pass && i >= 3) {
+      const clean = paint(bare, scene, i, along(scene, pass, i)).data, e = [];
+      for (let k = 0; k < d.length; k += 28) e.push(brightness(d, k) - brightness(clean, k));
+      off.push(rms(e));
+    }
     if (tripod && i >= 12) {
       const clean = paint(bare, scene, i, [0, 0, 0]).data, left = W / 2 + carAt(i), top = H / 2 + LANE - 20;
       const worst = (x0, x1) => {
@@ -170,7 +184,7 @@ export async function look(blob, { tripod = false } = {}) {
   const sound = [];
   if (a) for (let k = 0; k < a.n; k++) sound.push(blob.slice(a.off[k], a.off[k] + a.size[k]));
   return {
-    pictures: i, lost: stats.lost, shake: rms(jerk), wander: Math.max(...wander), noise: rms(settled(noise)), lines: mean(settled(lines)), flicker: Math.max(...steps.slice(4)), level: mean(settled(level)),
+    pictures: i, lost: stats.lost, shake: rms(jerk), wander: Math.max(...wander), noise: rms(settled(noise)), lines: mean(settled(lines)), flicker: Math.max(...steps.slice(4)), level: mean(settled(level)), white: mean(white), off: mean(off),
     rgb: colour.map((x) => mean(settled(x))), edge, trail, inside, duration: plan.at[plan.at.length - 1] + plan.step, times: plan.at,
     sound: a ? { samples: a.n, first: ptsOf(a, 0), last: ptsOf(a, a.n - 1), hash: await hash(new Blob([await new Blob(sound).arrayBuffer()])) } : null, w: v.width, h: v.height, size: blob.size,
   };

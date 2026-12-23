@@ -22,7 +22,7 @@ export function pickMime({ hevc = false, audio = true } = {}) {
   const list = [];
   if (hevc) list.push('video/mp4;codecs=hvc1.1.6.L123.B0' + a);
   list.push(
-    'video/mp4;codecs=avc1.640028' + a, // H.264 High: sharper than the Baseline default
+    'video/mp4;codecs=avc1.640028' + a, // H.264 High: honoured up to iOS 18.3; from 18.4 on the recorder always writes Constrained Baseline
     'video/mp4;codecs=avc1' + a,
     'video/mp4',
     'video/webm;codecs=vp9' + o,

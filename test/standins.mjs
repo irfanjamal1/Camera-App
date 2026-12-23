@@ -96,14 +96,14 @@ globalThis.document = {
   createElement: (tag) => (tag === 'canvas' ? { width: 0, height: 0, getContext: () => brush } : { videoWidth: W, set src(_) { soon(() => this.onloadedmetadata && this.onloadedmetadata()); }, removeAttribute() {}, load() {} }),
 };
 
-/** A recording of n pictures, a key frame every `every`. move(t): where the camera is after t seconds. */
-export function film(n, { fps = 30, every = 30, move = () => 0 } = {}) {
+/** A recording of n pictures of this size, a key frame every `every`. move(t): where the camera is after t seconds. */
+export function film(n, { fps = 30, every = 30, move = () => 0, size: [width, height] = [W, H] } = {}) {
   camera = (i) => move(i / fps);
   Object.assign(fault, { damaged: new Set(), swallowed: new Set(), encoderDies: new Set(), pace: 0, before: null });
   Object.assign(seen, { contexts: 0, open: 0, encoded: 0, views: [] });
   const number = (i) => { const u = new Uint8Array(4); new DataView(u.buffer).setUint32(0, i); return u; };
   const list = Array.from({ length: n }, (_, i) => i);
-  return writeMp4([{ type: 'video', timescale: 90000, width: W, height: H, entry: videoEntry({ codec: 'avc1.64001f', width: W, height: H, description: AVCC, colr: null }), size: list.map(() => 4), key: list.map((i) => (i % every ? 0 : 1)), dur: list.map(() => 90000 / fps), part: (i, j) => list.slice(i, j).map(number) }]);
+  return writeMp4([{ type: 'video', timescale: 90000, width, height, entry: videoEntry({ codec: 'avc1.64001f', width, height, description: AVCC, colr: null }), size: list.map(() => 4), key: list.map((i) => (i % every ? 0 : 1)), dur: list.map(() => 90000 / fps), part: (i, j) => list.slice(i, j).map(number) }]);
 }
 
 /** Runs the job. @returns pictures: the numbers in the new file; late: the largest error of their times in seconds; error: why it failed */
@@ -123,8 +123,8 @@ export async function job(blob, opt = {}) {
 // ---------------------------------------------------------------------------------------------
 // For enhanceui.js
 
-/** unread: so many reads fail; asked: how often replace() was; told: toasts; work(opt): what enhance() does; view: hook of the viewer. */
-export const ui = { video: null, unread: 0, asked: 0, told: [], work: null, view: null };
+/** unread: so many reads fail; asked: how often replace() was; told: toasts; written: what settled() waits for; thumb: what makeThumb() gives, drawing: it was asked; work(opt): what enhance() does; view: hook of the viewer. */
+export const ui = { video: null, unread: 0, asked: 0, told: [], written: null, thumb: 'thumb', drawing: false, work: null, view: null };
 class Element {
   constructor(tag) { Object.assign(this, { tag, nodeType: 1, hidden: false, className: '', textContent: '', children: [], attr: {}, on: {}, classList: { toggle() {} } }); }
   get firstChild() { return this.children[0]; }
@@ -151,12 +151,12 @@ export async function page(no, idle) {
 export const enhance = (blob, opt) => ui.work(opt);
 export const toast = (text) => ui.told.push(text);
 export const ask = async () => true;
-export const makeThumb = async () => 'thumb';
+export const makeThumb = async () => ((ui.drawing = true), ui.thumb);
 export const whenViewed = (f) => (ui.view = f);
 export const showAgain = () => ui.view(ui.video);
 export const status = () => ({ mode: 'disk', pendingWrites: ui.unread ? 1 : 0 });
 export const get = async () => (ui.unread ? (ui.unread--, null) : ui.video);
-export const settled = async () => {};
+export const settled = async () => ui.written;
 export async function replace(uid, changes) {
   ui.asked++;
   if (ui.unread && ui.unread--) throw Object.assign(new Error('not now'), { code: 'unread' });

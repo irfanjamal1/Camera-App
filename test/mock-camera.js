@@ -38,6 +38,8 @@
       { kind: 'videoinput', deviceId: 'back-wide', label: 'Back Camera', groupId: 'g2' },
       { kind: 'audioinput', deviceId: 'mic', label: 'iPhone Microphone', groupId: 'g3' },
     ],
+    lenses: null, // what each rear camera can do, by its id: { zoomMin, w, h }. The order of the devices is WebKit's (see phone11)
+    hangList: false, // true = the list of the cameras never comes
     failVideo: null, // set to an Error-like {name, message} to make camera access fail
     asked: [], // every picture size asked for, by opening a camera ('open') or by changing a running one ('change')
     openMs: 0, // time from asking for a camera until it delivers
@@ -54,6 +56,36 @@
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   /** Let the camera requests that hang get their camera after all, or a refusal ({name}). */
   mock.answer = (refusal) => mock.hung.splice(0).forEach((r) => r(refusal));
+
+  /**
+   * An iPhone 11 with iOS 26.4, as a real one reported itself: asked for a rear camera with 4032x3024, it gives the
+   * ultra-wide lens alone (zoom from 1). That the camera with both lenses has no 4032x3024 is not reported; it is what
+   * WebKit's way to count (pickRear) needs to come to that result.
+   */
+  mock.phone11 = () => {
+    mock.devices = [
+      { kind: 'videoinput', deviceId: 'front-1', label: 'Front Camera', groupId: 'g1' },
+      { kind: 'videoinput', deviceId: 'back-dualwide', label: 'Back Dual Wide Camera', groupId: 'g2' },
+      { kind: 'videoinput', deviceId: 'back-uw', label: 'Back Ultra Wide Camera', groupId: 'g3' },
+      { kind: 'videoinput', deviceId: 'back-wide', label: 'Back Camera', groupId: 'g4' },
+    ];
+    mock.lenses = { 'back-dualwide': { zoomMin: 0.5, w: 3840, h: 2160 }, 'back-uw': { zoomMin: 1, w: 4032, h: 3024 }, 'back-wide': { zoomMin: 1, w: 4032, h: 3024 } };
+  };
+  const capsOf = (id) => {
+    if (mock.noCaps) return {};
+    if (id.startsWith('front')) return mock.frontCaps;
+    const l = mock.lenses && mock.lenses[id];
+    return l ? { ...mock.rearCaps, zoom: { min: l.zoomMin, max: 10 }, width: { min: 1, max: l.w }, height: { min: 1, max: l.h } } : mock.rearCaps;
+  };
+  /** hasAnyInvalidConstraint() and facingModeFitnessScoreAdjustment() of WebKit: the most points win, then the order. */
+  const pickRear = (v) => {
+    const rear = mock.devices.filter((d) => mock.lenses[d.deviceId]);
+    const points = (d, i) => {
+      const { w, h } = mock.lenses[d.deviceId];
+      return rear.length - i + (ideal(v.deviceId, '') === d.deviceId ? 32 : 1) + (ideal(v.width, 0) <= w ? 2 : 1) + (ideal(v.height, 0) <= h ? 2 : 1);
+    };
+    return rear.map((d, i) => ({ id: d.deviceId, n: points(d, i) })).sort((a, b) => b.n - a.n)[0].id;
+  };
 
   const realGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   const ideal = (x, d) => (x == null ? d : typeof x === 'object' ? x.exact ?? x.ideal ?? d : x);
@@ -154,7 +186,9 @@
     }
     const v = c.video === true ? {} : c.video;
     let facing = ideal(v.facingMode, 'user');
-    const devId = v.deviceId ? ideal(v.deviceId, '') : '';
+    let devId = v.deviceId ? ideal(v.deviceId, '') : '';
+    // Only "exact" refuses. An "ideal" camera that is not there leaves the choice to the system.
+    if (devId && typeof v.deviceId === 'object' && !v.deviceId.exact && !mock.devices.some((d) => d.deviceId === devId)) devId = '';
     if (devId) {
       const dev = mock.devices.find((d) => d.deviceId === devId);
       if (!dev) {
@@ -165,6 +199,7 @@
       facing = devId.startsWith('front') ? 'user' : 'environment';
     }
     const front = facing === 'user';
+    if (!devId && !front && mock.lenses) devId = pickRear(v);
     mock.asked.push({ how: 'open', facing, width: ideal(v.width), height: ideal(v.height), fps: ideal(v.frameRate), zoom: ideal(v.zoom) });
     if (mock.hang > 0) {
       mock.hang--;
@@ -172,7 +207,8 @@
       if (refusal) throw Object.assign(new Error('denied'), refusal);
     }
     if (mock.openMs) await wait(mock.openMs);
-    const caps = mock.noCaps ? {} : front ? mock.frontCaps : mock.rearCaps;
+    const id = devId || (front ? 'front-1' : 'back-triple');
+    const caps = capsOf(id);
     /** Size and rate a request gets from this camera. */
     const fit = (w, h, rate) => {
       if (caps.width) {
@@ -219,7 +255,6 @@
     draw();
     const stream = canvas.captureStream(mock.maxFps); // drawing sets the pace
     const track = stream.getVideoTracks()[0];
-    const id = devId || (front ? 'front-1' : 'back-triple');
     track.getCapabilities = () => JSON.parse(JSON.stringify(caps));
     track.getSettings = () => ({ width: says.w, height: says.h, frameRate: st.fps, facingMode: facing, deviceId: id, zoom: st.zoom, torch: st.torch, whiteBalanceMode: st.wb });
     track.applyConstraints = async (cc) => {
@@ -274,7 +309,7 @@
       realStop();
     };
     try {
-      Object.defineProperty(track, 'label', { value: front ? 'Front Camera' : devId === 'back-uw' ? 'Back Ultra Wide Camera' : 'Back Triple Camera', configurable: true });
+      Object.defineProperty(track, 'label', { value: (mock.devices.find((d) => d.deviceId === id) || {}).label || '', configurable: true });
     } catch {
       /* label stays as is */
     }
@@ -297,7 +332,11 @@
     track.dispatchEvent(new Event('ended'));
   };
 
-  navigator.mediaDevices.enumerateDevices = async () => mock.devices.map((d) => ({ ...d }));
+  navigator.mediaDevices.enumerateDevices = async () => {
+    mock.lists = (mock.lists || 0) + 1;
+    if (mock.hangList) await new Promise(() => {});
+    return mock.devices.map((d) => (d.kind === 'videoinput' ? { ...d, getCapabilities: () => ({ ...structuredClone(capsOf(d.deviceId)), facingMode: [d.deviceId.startsWith('front') ? 'user' : 'environment'] }) } : { ...d }));
+  };
 
   mock.loadImage = async (url) => {
     const res = await fetch(url);

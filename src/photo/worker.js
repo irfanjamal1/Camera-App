@@ -11,10 +11,9 @@
 import { Gpu } from './gl.js';
 import { Burst, compileBurst } from './burst.js';
 import { LOOKS, compileFinish, finish, plain, seen as asSeen } from './finish.js';
-import { jpegSize, withExif } from './exif.js';
+import { jpeg, small } from './file.js';
 
 const PICK = 3; // the sharpest of the first few frames becomes the reference
-const THUMB = 360;
 const WAITING = 120e6; // bytes of frames that wait to be merged, all photos together: then the camera has to wait
 const REST_MS = 1000; // memory is given back after this long without work
 
@@ -54,7 +53,7 @@ const handlers = {
       postMessage({ t: 'ready', ok: true, ms: Math.round(performance.now() - t0), max: g.maxSize });
     } catch (e) {
       gone = true;
-      postMessage({ t: 'ready', ok: false, why: why(e), lost: !!g && g.lost });
+      postMessage({ t: 'ready', ok: false, why: why(e), lost: !!e.fatal || (!!g && g.lost) });
     }
   },
 
@@ -118,7 +117,7 @@ const handlers = {
         const c = new OffscreenCanvas(w, h);
         c.getContext('2d', { alpha: false }).drawImage(o.picture, 0, 0);
         o.picture.close();
-        const [blob, thumb] = await Promise.all([jpeg(c, w, h, o), tiny(small(c, w, h))]);
+        const [blob, thumb] = await Promise.all([jpeg(c, w, h, o.quality, o.meta), tiny(small(c, w, h))]);
         c.width = c.height = 1;
         postMessage({ t: 'done', id: o.id, blob, thumb, w, h, info: {} });
       } catch (e) {
@@ -241,6 +240,7 @@ async function develop(job) {
   const b = job.burst;
   const take = (i) => job.parts.splice(i, 1)[0];
   b.begin(take(job.parts.length > 1 ? await b.sharpest(job.parts.slice(0, pick)) : 0));
+  let told = false;
   for (;;) {
     answer();
     await until(job, () => job.parts.length || job.closed);
@@ -248,8 +248,9 @@ async function develop(job) {
     await b.add(take(0));
     await g.done(); // one frame at a time, so that new ones get their turn
     postMessage({ t: 'step', id: job.id });
-    if (b.used === 2) {
-      // Two frames tell how noisy the scene is: bright scenes need few frames, dark ones all of them.
+    if (!told && (b.bands || b.used > 2)) {
+      told = true;
+      // Two frames tell how noisy the scene is (three, if one of them does not fit): bright scenes need few frames, dark ones all of them.
       const n = Math.max(job.least, Math.min(job.most, Math.ceil((b.grain / 1.6) ** 2)));
       postMessage({ t: 'want', id: job.id, n });
     }
@@ -287,7 +288,7 @@ async function save(job) {
   const preview = small(g.canvas, w, h);
   const picture = job.out === 'picture' ? g.canvas.transferToImageBitmap() : null;
   try {
-    const [blob, thumb] = await Promise.all([picture ? undefined : jpeg(g.canvas, w, h, job), picture ? undefined : tiny(preview), g.settled()]);
+    const [blob, thumb] = await Promise.all([picture ? undefined : jpeg(g.canvas, w, h, job.quality, job.meta), picture ? undefined : tiny(preview), g.settled()]);
     return { w, h, blob, thumb, picture, preview, encode: Math.round(performance.now() - t0) };
   } catch (e) {
     if (picture) picture.close();
@@ -301,7 +302,7 @@ async function deliver(job, { preview, encode, ...out }) {
   g.peak = g.bytes;
   if (job.waiting) await Promise.race([until(job, () => !job.waiting), new Promise((r) => setTimeout(r, 1500))]);
   if (job.proof) {
-    info.match = +alike(preview, job.proof).toFixed(3);
+    info.match = +alike(preview, job.proof, job.matrix).toFixed(3);
     if (info.match < 0.75) {
       if (out.picture) out.picture.close();
       throw new Error('the picture does not match the shutter frame (' + info.match + ')');
@@ -310,40 +311,20 @@ async function deliver(job, { preview, encode, ...out }) {
   postMessage({ t: 'done', id: job.id, ...out, info }, out.picture ? [out.picture] : []);
 }
 
-/** The JPEG file, with its capture date. */
-async function jpeg(canvas, w, h, { quality, meta }) {
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
-  // iOS can hand out a 1x1 picture without an error, so the file has to be as large as it should be, in pixels and in bytes.
-  const size = blob && (await jpegSize(blob));
-  if (!blob || blob.type !== 'image/jpeg' || blob.size < 100 + (w * h) / 2000 || (size && (size.w !== w || size.h !== h))) throw new Error('Could not encode image');
-  if (!meta) return blob;
-  try {
-    return await withExif(blob, meta);
-  } catch {
-    return blob; // a photo without its date is better than none
-  }
-}
-
-/** The picture in thumbnail size. */
-function small(canvas, w, h) {
-  const k = Math.min(1, THUMB / Math.max(w, h));
-  const c = new OffscreenCanvas(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
-  const ctx = c.getContext('2d', { alpha: false });
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(canvas, 0, 0, c.width, c.height);
-  return c;
-}
-
 const tiny = (c) => c.convertToBlob({ type: 'image/jpeg', quality: 0.75 });
 
-/** Do both show the same thing? Correlation of brightness on a coarse grid, 1 = the same. */
-function alike(...pictures) {
+/**
+ * Do both show the same thing? Correlation of brightness on a coarse grid, 1 = the same. The proof comes without the colour
+ * filter: it is applied here, with everything that turns white by it.
+ */
+function alike(picture, proof, matrix) {
   const n = 24;
-  const [a, b] = pictures.map((picture) => {
+  const [a, b] = [picture, proof].map((p) => {
     const ctx = new OffscreenCanvas(n, n).getContext('2d', { alpha: false, willReadFrequently: true });
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(picture, 0, 0, n, n);
+    ctx.drawImage(p, 0, 0, n, n);
     const px = ctx.getImageData(0, 0, n, n).data;
+    if (p === proof && matrix) filtered(px, matrix);
     const y = Array.from({ length: n * n }, (_, i) => 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]);
     const mean = y.reduce((p, q) => p + q, 0) / y.length;
     return y.map((v) => v - mean);
@@ -351,6 +332,14 @@ function alike(...pictures) {
   const dot = (p, q) => p.reduce((s, v, i) => s + v * q[i], 0);
   if (dot(b, b) / b.length < 4) return 1; // a blank wall proves nothing
   return dot(a, b) / Math.sqrt(dot(a, a) * dot(b, b) + 1e-9);
+}
+
+/** The colour filter on pixels in memory; the array limits the values to 0..255. @param {Uint8ClampedArray} px */
+function filtered(px, m) {
+  for (let i = 0; i < px.length; i += 4) {
+    const [r, g, b] = [px[i], px[i + 1], px[i + 2]];
+    for (let c = 0; c < 3; c++) px[i + c] = m[c * 4] * r + m[c * 4 + 1] * g + m[c * 4 + 2] * b + m[c * 4 + 3];
+  }
 }
 
 /**

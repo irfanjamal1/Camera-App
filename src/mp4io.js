@@ -67,9 +67,6 @@ function parseSampleEntry(u, stsd, t) {
         t.nalLen = (u[c.start + 21] & 3) + 1;
       } else if (c.type === 'colr') t.colr = u.slice(c.p, c.end);
     }
-  } else {
-    t.channels = d.getUint16(e.start + 16);
-    t.sampleRate = d.getUint32(e.start + 24) >>> 16;
   }
 }
 
@@ -82,8 +79,6 @@ function parseTrak(u, trak, movie) {
     t.id = d.getUint32(tkhd.start + (v1 ? 20 : 12));
     const m = tkhd.start + (v1 ? 52 : 40);
     t.matrix = u.slice(m, m + 36); // rotation / mirroring, kept as it is
-    t.tkWidth = d.getUint32(m + 36) / 65536;
-    t.tkHeight = d.getUint32(m + 40) / 65536;
   }
   const edts = child(u, trak, 'edts');
   const elst = edts && child(u, edts, 'elst');
@@ -471,26 +466,8 @@ export function wrapMp4(tracks, body, { created = 0 } = {}) {
   return new Blob([header(tracks, body.size, created), body], { type: 'video/mp4' });
 }
 
-/** Sample ranges of a source track as slices of the source Blob; neighbours are merged. */
-export const slicer = (blob, t, map = null) => (i, j) => {
-  const out = [];
-  let a = -1;
-  let b = -1;
-  for (let k = i; k < j; k++) {
-    const s = map ? map[k] : k;
-    if (t.off[s] === b) b += t.size[s];
-    else {
-      if (b > a) out.push(blob.slice(a, b));
-      a = t.off[s];
-      b = a + t.size[s];
-    }
-  }
-  if (b > a) out.push(blob.slice(a, b));
-  return out;
-};
-
 /** The audio track exactly as recorded: same bytes, same sample entry, same start trim. */
-export function passthroughAudio(blob, a, unsignalled = 0) {
+export function passthroughAudio(a, unsignalled = 0) {
   const start = Math.round(a.delay * a.timescale) - a.mediaTime + a.dts[0]; // first sample, in ticks relative to the movie start
   const dur = [];
   for (let i = 0, at = 0; i < a.n; i++) {
@@ -505,5 +482,5 @@ export function passthroughAudio(blob, a, unsignalled = 0) {
   const aac = a.format === 'mp4a';
   const said = aac && !!(a.hasEdit || a.roll);
   const skip = aac && !said ? Math.min(unsignalled, dur.length * 1024) : 0;
-  return { type: 'audio', timescale: a.timescale, entry: a.entry, language: a.language, mediaTime: (start < 0 ? -start : 0) + skip, lead: Math.max(0, start), size: a.size, dur, off: a.off, part: slicer(blob, a), edit: said || !!skip, roll: said || !!skip };
+  return { type: 'audio', timescale: a.timescale, entry: a.entry, language: a.language, mediaTime: (start < 0 ? -start : 0) + skip, lead: Math.max(0, start), size: a.size, dur, off: a.off, edit: said || !!skip, roll: said || !!skip };
 }

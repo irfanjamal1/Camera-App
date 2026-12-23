@@ -399,6 +399,14 @@ export class Compositor {
     this.depth = 0;
   }
 
+  /** Nothing is drawn for a while: give back the camera frame, by far the largest texture, and what is spare. */
+  rest() {
+    if (this.lost) return;
+    this.g.trim();
+    this.g.dropInput();
+    this.show = null; // it named some of them
+  }
+
   /** Give all picture memory back. The compiled shaders stay for the next time. */
   release() {
     this.settle.reset();

@@ -7,7 +7,7 @@
 //                 {t: 'alive'} (a photo has got a step further)
 
 import { Gpu } from '../photo/gl.js';
-import { withExif } from '../photo/exif.js';
+import { jpeg, small as reduced } from '../photo/file.js';
 import { readGraph, unpackModel } from './model.js';
 import { Net } from './net.js';
 import { Lens, compileLens } from './lens.js';
@@ -16,7 +16,6 @@ import { findSubject, dropIslands, resembles } from './mask.js';
 const STILL = 512; // pixels a side the network sees of a photo: what it was trained with
 const LIVE = 256; // of the live picture: four times faster, the outline a little coarser
 const PEOPLE = 256; // what the person model wants
-const THUMB = 360;
 
 /** @type {Gpu | null} */
 let g = null;
@@ -97,7 +96,7 @@ onmessage = ({ data }) => handlers[data.t](data);
 function queue(o, work) {
   chain = chain.then(async () => {
     try {
-      if (!g || g.lost) throw new Error('graphics context lost');
+      if (!g || g.lost) throw new Error('the graphics context had gone before'); // not the fault of this photo
       await work(o);
     } catch (e) {
       postMessage({ t: 'failed', id: o.id, why: why(e), fatal: !g || g.lost || !!e.fatal });
@@ -159,27 +158,6 @@ async function photo({ id, picture, tap, strength, quality, meta }) {
     if (lens) lens.release();
     g.peak = g.bytes;
   }
-}
-
-/** The JPEG file, with its capture date. */
-async function jpeg(canvas, w, h, quality, meta) {
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
-  if (!blob || blob.type !== 'image/jpeg' || blob.size < 100 + (w * h) / 2000) throw new Error('Could not encode image'); // iOS can hand out a 1x1 picture without an error
-  try {
-    return await withExif(blob, meta);
-  } catch {
-    return blob; // a photo without its date is better than none
-  }
-}
-
-/** The canvas in small, for the gallery. */
-function reduced(canvas, w, h) {
-  const k = Math.min(1, THUMB / Math.max(w, h));
-  const c = new OffscreenCanvas(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
-  const ctx = c.getContext('2d', { alpha: false });
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(canvas, 0, 0, c.width, c.height);
-  return c;
 }
 
 /**

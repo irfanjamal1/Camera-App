@@ -2,9 +2,9 @@
 // Generated into /sw.js by build.mjs (the lists below are filled in at build time). It only ever
 // answers same-origin GET requests for this app's own files, and it never stores anything else.
 
-const REV = "f4ccabd68fe6";
+const REV = "ba5b3aab5793";
 const CACHE = 'camera-' + REV;
-const CORE = ["assets/app-4c1aca207e.css","assets/app-89c7a1e883.webmanifest","assets/app-K5BIY6T3.js","assets/boot-9d3659590d.js","assets/chunk-2624OD6P.js","assets/chunk-476ZUILE.js","assets/chunk-CELPSWEC.js","assets/chunk-DYRCMFSY.js","assets/chunk-EHTVZZ4X.js","assets/chunk-JUI67KSN.js","assets/chunk-N56432UX.js","assets/chunk-T5MD67F6.js","assets/chunk-UKQAVBBY.js","assets/chunk-VAFPVUOJ.js","assets/chunk-WLBZTYO4.js","assets/chunk-YI7GBVEP.js","assets/chunk-YJKTCUNP.js","assets/icon-180-ad83f54242.png","assets/icon-192-35d060219d.png","assets/icon-512-b2d8eeb540.png","assets/live-worker-dd005a86.js","assets/photo-worker-1d78616c.js","assets/qr-worker-492be40a.js","assets/subject-worker-43bb2cd5.js","index.html"]; // page, styles and scripts: everything needed to start
+const CORE = ["assets/app-4c1aca207e.css","assets/app-89c7a1e883.webmanifest","assets/app-NNBO5EZ5.js","assets/boot-9e2bd319e9.js","assets/chunk-2WMFSR3C.js","assets/chunk-3MVIJ3A7.js","assets/chunk-476ZUILE.js","assets/chunk-6TRM7N6P.js","assets/chunk-6ZGCT7MK.js","assets/chunk-AUGTNPSA.js","assets/chunk-CELPSWEC.js","assets/chunk-DYRCMFSY.js","assets/chunk-JUI67KSN.js","assets/chunk-NIC72ZSR.js","assets/chunk-UKQAVBBY.js","assets/chunk-WLBZTYO4.js","assets/chunk-YI7GBVEP.js","assets/icon-180-ad83f54242.png","assets/icon-192-35d060219d.png","assets/icon-512-b2d8eeb540.png","assets/live-worker-dd005a86.js","assets/photo-worker-e30c4eab.js","assets/qr-worker-492be40a.js","assets/subject-worker-ad913c7d.js","index.html"]; // page, styles and scripts: everything needed to start
 const EXTRA = {"model":"vendor/models/selfie_segmentation.tflite","subject":"vendor/models/subject.bin","simd":"vendor/tflite/tflite-simd.wasm","plain":"vendor/tflite/tflite.wasm","sums":{"vendor/tflite/tflite-simd.wasm":"2f94d03bec242991db8e34be18802dcd136125f036370a76a050c940c4a07498","vendor/tflite/tflite.wasm":"23eb7aeab713db51e76559d8ed3dbbd3942d007bd1b06dcd7907b5cd68439b5e","vendor/models/selfie_segmentation.tflite":"8d13b7fae74af625c641226813616a2117bd6bca19eb3b75574621fc08557f27","vendor/models/subject.bin":"076ed6102fb3ffc995251a404730da501c684e8a328ef69b2f2d08483d5c0951"}}; // large files used by Portrait and Cinematic
 
 // Minimal WebAssembly module using a SIMD instruction: tells us which engine build this phone needs.
@@ -76,6 +76,8 @@ self.addEventListener('install', (event) => {
         throw new Error('the page belongs to another build');
       }
       await Promise.allSettled(extras().map((p) => store(cache, p))); // best effort; fetched on demand otherwise
+      // A build that was waiting already may have taken charge meanwhile, and that deletes every other cache (see 'activate').
+      if (!(await caches.has(CACHE))) throw new Error('the cache was deleted during the installation'); // the next check starts anew
     })()
   );
 });

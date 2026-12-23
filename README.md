@@ -35,9 +35,10 @@ iOS gives web pages a camera stream and little else, so some things cannot be do
 - No 120/240 fps capture, so Slo-mo is frame-blended rather than true high-speed footage.
 - Portrait keeps people, animals, food and things sharp, Cinematic only people. The blur follows an outline, not a depth
   sensor: what lies in front of the subject, and the ground at its feet, is blurred like the far background.
-- Photos are JPEG at up to 12 MP. No HEIF, ProRAW, 48 MP, Live Photos, HDR video or Action mode.
+- Photos are JPEG at up to 12 MP, portraits have 5 MP (more takes too much memory on older iPhones). Front-camera video is at most 1080p. No HEIF, ProRAW, 48 MP, Live Photos, HDR video or Action mode.
 - No Spatial photos/video: they need two cameras at once and a web page gets one.
 - Saving to Photos goes through the iOS share sheet (a web app cannot write to the photo library itself).
+- A call or an alarm that takes the microphone away ends a recording with sound. What was recorded until then is kept.
 
 Use **System** mode when you need the full iOS pipeline for a shot.
 
@@ -71,7 +72,7 @@ is complete.
 
 Because the app starts from the stored copy, a new build is picked up through `version.json`: the
 app asks the site which build is current, offers "Update ready", downloads the new build in full
-and only then switches to it. Large files that have not changed are kept, so most updates are small.
+and only then switches to it, once every capture is stored. Large files that have not changed are kept, so most updates are small.
 
 ## Privacy and security
 
